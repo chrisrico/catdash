@@ -19,8 +19,13 @@
   } from "./api.js";
   import { palette, baseOption, timeAxis, valueAxis } from "./echarts.js";
   import { themeState } from "./theme.svelte.js";
+  import { catColor, catName, catVar, joinedMs, spanDays } from "./cats.js";
 
-  let { weights, duration = null } = $props();
+  // byCat: stack the visit bars per cat (the "All cats" view) — weights.raw
+  // rows carry the pet_id each visit is attributed to; pets gives the order
+  // and colours. rangeStartMs anchors the visits/day average (see spanDays).
+  // firstSeenMs: when the one cat shown first appeared (pets.first_seen).
+  let { weights, duration = null, pets = [], byCat = false, rangeStartMs = null, firstSeenMs = null } = $props();
 
   const DAY = 86400000;
   const MIN = 60;
@@ -62,8 +67,9 @@
 
   const summary = $derived.by(() => {
     const total = visits.length;
-    const days = perDay.length || 1;
-    return { total, days, avg: total / days, peak: byHour.indexOf(Math.max(...byHour)) };
+    // Same averaging as the cat cards (unrounded), so the two always agree.
+    const span = spanDays(joinedMs(firstSeenMs, visits[0]), rangeStartMs) || 1;
+    return { total, days: Math.max(1, Math.round(span)), avg: total / span, peak: byHour.indexOf(Math.max(...byHour)) };
   });
 
   const fmtHour = (h) => `${h % 12 === 0 ? 12 : h % 12}${h < 12 ? "a" : "p"}`;
@@ -91,11 +97,16 @@
     // nearest preceding weigh-in (within MATCH_WINDOW); leave weight or duration
     // blank when its half of the pair is missing.
     const weighIns = (weights?.raw ?? [])
-      .map((r) => ({ ms: new Date(r.timestamp).getTime(), weight: r.weight_lbs, invalid: !!r.invalid }))
+      .map((r) => ({
+        ms: new Date(r.timestamp).getTime(),
+        weight: r.weight_lbs,
+        invalid: !!r.invalid,
+        petId: r.pet_id,
+      }))
       .filter((w) => inBucket(w.ms))
       .sort((a, b) => a.ms - b.ms);
     const durs = (duration?.samples ?? [])
-      .map(([t, sec]) => ({ ms: new Date(t).getTime(), sec }))
+      .map(([t, sec, petId]) => ({ ms: new Date(t).getTime(), sec, petId }))
       .filter((d) => inBucket(d.ms))
       .sort((a, b) => a.ms - b.ms);
 
@@ -112,7 +123,7 @@
         used.add(match);
         rows.push({ ...weighIns[match], sec: d.sec });
       } else {
-        rows.push({ ms: d.ms, weight: null, sec: d.sec });
+        rows.push({ ms: d.ms, weight: null, sec: d.sec, petId: d.petId });
       }
     }
     weighIns.forEach((w, i) => {
@@ -147,17 +158,45 @@
     const samples = (duration?.samples ?? []).map(([t, s]) => [new Date(t).getTime(), s]);
     const ranges = bucketRanges(samples, unit);
 
-    const series = [
-      {
-        name: unit === "day" ? "Visits/day" : `Visits/${unit}`,
+    const visitsLabel = unit === "day" ? "Visits/day" : `Visits/${unit}`;
+    const series = [];
+    if (byCat) {
+      // One stacked segment per cat (fixed cat colours), plus the visits no cat
+      // could be matched to, so the stack still totals every visit. ECharts
+      // stacks by data index, not x value, so every series gets the same
+      // bucket list (zero-filled) or segments land on the wrong bars.
+      const raw = weights?.raw ?? [];
+      const buckets = [...new Set(perDay.map(([d]) => bucketStartMs(d, unit)))].sort((a, b) => a - b);
+      const owners = [...pets.map((p) => p.id), null];
+      for (const id of owners) {
+        const mine = raw.filter((r) => (id ? r.pet_id === id : !pets.some((p) => p.id === r.pet_id)));
+        if (!mine.length) continue;
+        const counts = new Map(buckets.map((b) => [b, 0]));
+        for (const r of mine) {
+          const b = bucketStartMs(new Date(r.timestamp).getTime(), unit);
+          counts.set(b, counts.get(b) + 1);
+        }
+        series.push({
+          name: id ? catName(pets, id) : "Unknown",
+          type: "bar",
+          stack: "visits",
+          data: buckets.map((b) => [b, counts.get(b)]),
+          z: 1,
+          barMaxWidth: 36,
+          itemStyle: { color: catColor(c, pets, id), borderColor: c.tooltipBg, borderWidth: 1 },
+        });
+      }
+    } else {
+      series.push({
+        name: visitsLabel,
         type: "bar",
         data: bucketBy(perDay, unit, sum),
         z: 1,
         barMaxWidth: 36,
         barMinHeight: 1,
         itemStyle: { color: c.barCycle, borderColor: c.accent },
-      },
-    ];
+      });
+    }
 
     if (ranges.length) {
       // A floating range bar (p10–p90) with a median tick, per bucket, drawn on
@@ -206,7 +245,10 @@
     const base = baseOption(c);
     return {
       ...base,
-      grid: { left: 46, right: 48, top: 28, bottom: 28 },
+      // The per-cat legend has up to 4 entries and wraps on a phone, where at
+      // the top it would run into the axis names: put it under the plot.
+      grid: { left: 46, right: 48, top: 28, bottom: byCat ? 64 : 28 },
+      legend: byCat ? { ...base.legend, bottom: 0 } : base.legend,
       tooltip: {
         ...base.tooltip,
         formatter: (ps) => {
@@ -233,8 +275,8 @@
         {
           ...valueAxis(c),
           minInterval: 1,
-          name: "visits",
-          nameTextStyle: { color: c.accent },
+          name: byCat ? visitsLabel.toLowerCase() : "visits",
+          nameTextStyle: { color: byCat ? c.muted : c.accent },
         },
         {
           ...valueAxis(c),
@@ -278,11 +320,25 @@
       <p class="modal-sub">Visits ({detail.rows.length})</p>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>When</th><th class="num">Weight</th><th class="num">Time in box</th></tr></thead>
+          <thead>
+            <tr>
+              <th>When</th>
+              {#if byCat}<th>Cat</th>{/if}
+              <th class="num">Weight</th>
+              <th class="num">Time in box</th>
+            </tr>
+          </thead>
           <tbody>
             {#each detail.rows as row}
               <tr>
                 <td>{fmtDateTime(row.ms)}</td>
+                {#if byCat}
+                  <td>
+                    <span class="cat-tag" style="--dot: {catVar(pets, row.petId)}">
+                      <span class="cat-dot"></span>{catName(pets, row.petId)}
+                    </span>
+                  </td>
+                {/if}
                 <td class="num">
                   {#if row.weight != null}<span class="pill weight" class:invalid={row.invalid}>{fmtLbs(row.weight)}</span>{/if}
                 </td>

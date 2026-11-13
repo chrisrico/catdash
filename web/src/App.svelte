@@ -1,11 +1,16 @@
 <script>
   import { fetchJSON, postJSON, rangeToStart, ACTIVITY_CATEGORIES } from "./lib/api.js";
+  import { untrack } from "svelte";
+  import { catSummary, feedersFor, rangeStartOf } from "./lib/cats.js";
   import { loadPersisted, savePersisted } from "./lib/persist.js";
   import { themeState } from "./lib/theme.svelte.js";
   import { ensurePush } from "./lib/push.js";
   import Controls from "./lib/Controls.svelte";
   import Robots from "./lib/Robots.svelte";
   import Cards from "./lib/Cards.svelte";
+  import CatCards from "./lib/CatCards.svelte";
+  import Household from "./lib/Household.svelte";
+  import WeightCompareChart from "./lib/WeightCompareChart.svelte";
   import WeightFoodChart from "./lib/WeightFoodChart.svelte";
   import HabitsChart from "./lib/HabitsChart.svelte";
   import ActivityFilter from "./lib/ActivityFilter.svelte";
@@ -84,24 +89,47 @@
   const subtitle = $derived(
     pets.length === 1
       ? `${pets[0].name}'s weight, litter-box & feeder history`
-      : "Weight, litter-box & feeder history"
+      : pets.length > 1
+        ? `${pets.map((p) => p.name).join(" & ")} · weight, litter-box & feeder history`
+        : "Weight, litter-box & feeder history"
   );
 
   const selectedPet = $derived(pets.find((p) => p.id === petId));
+  // "All cats" with more than one cat is the household overview: a card and a
+  // line per cat, never a figure that blends them. Otherwise it's one cat.
+  const overview = $derived(pets.length > 1 && !selectedPet);
 
-  // Does the selected cat eat from any feeder (its own or a shared one)? A cat
-  // fed manually has none, so its chart shows weight only. "All cats" counts
-  // every feeder. No feeder rows yet (first collection still running, or the
-  // fetch failed) means unknown, not "none": keep showing whatever food exists.
-  const hasFeeder = $derived(
-    feeders.length === 0 || feeders.some((f) => !petId || !f.pet_id || f.pet_id === petId)
+  const rangeStartMs = $derived(rangeStartOf(range));
+  const firstSeenMs = $derived(
+    selectedPet?.first_seen ? new Date(selectedPet.first_seen).getTime() : null
   );
 
+  // Feeders the selected cat eats from (its own + shared). A cat fed by hand
+  // has none, so its chart shows weight only. No feeder rows at all (first
+  // collection still running, or the fetch failed) means unknown, not "none":
+  // fall back to whatever food data exists.
+  const feederNames = $derived(
+    feeders.length
+      ? feedersFor(feeders, petId).map((f) => f.name || "Feeder")
+      : sections.food.data?.daily?.length
+        ? ["Feeder"]
+        : []
+  );
+  const hasFeeder = $derived(feederNames.length > 0);
+
+  const samples = $derived(sections.habits.data?.duration?.samples ?? []);
+  const summary = $derived(
+    selectedPet && sections.weights.data
+      ? catSummary({ petId, weights: sections.weights.data, samples, rangeStartMs, firstSeenMs })
+      : null
+  );
+
+  // Household-wide (stats are never cat-filtered).
   const footnote = $derived.by(() => {
     const s = sections.stats.data;
     if (!s) return "";
     const last = s.weight.last ? new Date(s.weight.last).toLocaleString() : "—";
-    return `${s.weight.count} weight readings · ${s.usage.total_cycles} cycles · ${s.feeder.feedings} feedings · latest reading ${last}`;
+    return `${s.usage.total_cycles} cycles · ${s.feeder.feedings} feedings · last weigh-in ${last}`;
   });
 
   async function loadSection(key, url) {
@@ -125,7 +153,8 @@
       loadFeeders(),
       loadSection("weights", `/api/weights?${qs}`),
       loadSection("food", `/api/food?${qs}`),
-      loadSection("stats", `/api/stats?${petId ? `pet_id=${encodeURIComponent(petId)}` : ""}`),
+      // Stats feed the household cards and footnote — devices, not one cat.
+      loadSection("stats", "/api/stats"),
       loadSection("habits", `/api/habits?${qs}`),
       loadActivities(),
     ]);
@@ -145,6 +174,7 @@
     if (start) qs.set("start", start);
     qs.set("limit", "300");
     qs.set("types", activityTypes.join(","));
+    if (petId) qs.set("pet_id", petId);
     await loadSection("activities", `/api/activities?${qs}`);
   }
 
@@ -152,6 +182,9 @@
     try {
       pets = await fetchJSON("/api/pets");
       if (pets.length === 1) petId = pets[0].id;
+      // A saved cat that's no longer on the account would filter every fetch
+      // to nothing; fall back to all cats.
+      else if (petId && !pets.some((p) => p.id === petId)) petId = "";
     } catch (err) {
       console.error("[catdash] failed to load pets:", err);
       status = `Error: ${err.message}`;
@@ -311,9 +344,11 @@
   });
 
   $effect(() => {
-    // Refetch just the activity feed when the category filter changes.
+    // Refetch just the activity feed when the category filter changes. untrack:
+    // loadActivities reads petId/range, and a cat or range change already
+    // refetches it via refresh() — tracking them here would race a second fetch.
     void activityTypes;
-    if (ready) loadActivities();
+    if (ready) untrack(() => loadActivities());
   });
 
   loadPets();
@@ -346,61 +381,109 @@
   {#if activeTab === "live"}
     <Robots bind:live={streamLive} />
   {:else if activeTab === "trends"}
-    <Controls {pets} bind:petId bind:range {feeders} onAssignFeeder={assignFeeder} />
+    <Controls {pets} bind:petId bind:range />
 
-    {#if sections.stats.data}
-      <Cards
-        stats={sections.stats.data}
-        weights={sections.weights.data}
-        foodLevels={sections.food.data?.levels}
-      />
-    {:else if sections.stats.error}
-      <div class="panel-error">Stats failed to load: {sections.stats.error}</div>
+    {#if overview}
+      {#if sections.weights.data}
+        <CatCards
+          {pets}
+          weights={sections.weights.data}
+          {samples}
+          {feeders}
+          {rangeStartMs}
+          onPick={(id) => (petId = id)}
+        />
+      {/if}
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Weight</h2>
+          <span class="hint">Median weigh-in per period, one line per cat · pick a cat for food &amp; detail</span>
+        </div>
+        {#if sections.weights.data}
+          <WeightCompareChart {pets} weights={sections.weights.data} onToggleInvalid={setWeighInInvalid} />
+        {:else if sections.weights.error}
+          <div class="panel-error">Chart failed to load: {sections.weights.error}</div>
+        {/if}
+      </section>
+    {:else}
+      {#if summary}
+        <Cards {summary} food={sections.food.data} {feederNames} {rangeStartMs} />
+      {/if}
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>{hasFeeder ? "Weight & food" : "Weight"}</h2>
+          <span class="hint">
+            Weight trend (median + 7-day avg) ·
+            {hasFeeder ? `food from ${feederNames.join(", ")}` : `${selectedPet?.name ?? "this cat"} is fed by hand`}
+          </span>
+        </div>
+        {#if sections.weights.data && sections.food.data}
+          <WeightFoodChart
+            weights={sections.weights.data}
+            food={sections.food.data}
+            showFood={hasFeeder}
+            onToggleInvalid={setWeighInInvalid}
+          />
+        {:else if sections.weights.error || sections.food.error}
+          <div class="panel-error">
+            Chart failed to load: {sections.weights.error || sections.food.error}
+          </div>
+        {/if}
+      </section>
     {/if}
 
     <section class="panel">
       <div class="panel-head">
-        <h2>Weight &amp; food</h2>
+        <h2>Bathroom habits</h2>
         <span class="hint">
-          Weight trend (median + 7-day avg) ·
-          {hasFeeder ? "food dispensed per bucket" : `no feeder — ${selectedPet?.name ?? "this cat"} is fed manually`}
+          {overview ? "Visits per cat, and what time of day the box gets used" : `How often & what time of day ${selectedPet?.name ?? "your cat"} uses the box`}
         </span>
       </div>
-      {#if sections.weights.data && sections.food.data}
-        <WeightFoodChart
-          weights={sections.weights.data}
-          food={sections.food.data}
-          showFood={hasFeeder}
-          onToggleInvalid={setWeighInInvalid}
-        />
-      {:else if sections.weights.error || sections.food.error}
-        <div class="panel-error">
-          Chart failed to load: {sections.weights.error || sections.food.error}
-        </div>
-      {/if}
-    </section>
-
-    <section class="panel">
-      <div class="panel-head">
-        <h2>Bathroom habits</h2>
-        <span class="hint">How often &amp; what time of day {selectedPet?.name ?? "your cats"} use{selectedPet ? "s" : ""} the box</span>
-      </div>
       {#if sections.weights.data}
-        <HabitsChart weights={sections.weights.data} duration={sections.habits.data?.duration} />
+        <HabitsChart
+          weights={sections.weights.data}
+          duration={sections.habits.data?.duration}
+          {pets}
+          byCat={overview}
+          {rangeStartMs}
+          firstSeenMs={overview ? null : firstSeenMs}
+        />
       {:else if sections.weights.error}
         <div class="panel-error">Habits failed to load: {sections.weights.error}</div>
       {/if}
     </section>
+
+    {#if overview || pets.length <= 1}
+      <h2 class="section-title">Household</h2>
+      {#if sections.stats.data}
+        <Household
+          stats={sections.stats.data}
+          {feeders}
+          {pets}
+          foodLevels={sections.food.data?.levels}
+          onAssignFeeder={assignFeeder}
+        />
+      {:else if sections.stats.error}
+        <div class="panel-error">Household stats failed to load: {sections.stats.error}</div>
+      {/if}
+    {/if}
   {:else if activeTab === "activity"}
     <Controls {pets} bind:petId bind:range />
 
     <section class="panel">
       <div class="panel-head">
-        <h2>Recent activity</h2>
+        <div>
+          <h2>Recent activity</h2>
+          {#if selectedPet && pets.length > 1}
+            <span class="hint">{selectedPet.name}'s weigh-ins + the box's own events</span>
+          {/if}
+        </div>
         <ActivityFilter bind:selected={activityTypes} />
       </div>
       {#if sections.activities.data}
-        <ActivityTable activities={sections.activities.data} onToggleInvalid={setWeighInInvalid} />
+        <ActivityTable activities={sections.activities.data} onToggleInvalid={setWeighInInvalid} {pets} />
       {:else if sections.activities.error}
         <div class="panel-error">Activity failed to load: {sections.activities.error}</div>
       {/if}

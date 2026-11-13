@@ -1,72 +1,75 @@
 <script>
-  import { fmtDateTime } from "./api.js";
+  // Headline cards for ONE cat. Only things that belong to the cat live here —
+  // the box's faults and the feeder's hopper are household facts (Household).
+  //   summary: catSummary() for this cat over the loaded range.
+  //   food:    /api/food for this cat (its own + shared feeders), or null.
+  //   feederNames: names of the feeders it eats from; [] = fed by hand.
+  import { fmtChange, fmtDay, fmtSec, fmtAgo, spanDays } from "./cats.js";
+  import { dayToLocalTime } from "./api.js";
 
-  let { stats, weights = null, foodLevels = null } = $props();
+  let { summary, food = null, feederNames = [], rangeStartMs = null } = $props();
 
-  // Each raw weigh-in is one bathroom visit; report the average per local day.
-  const visits = $derived.by(() => {
-    const raw = weights?.raw ?? [];
-    if (!raw.length) return null;
-    const days = new Set(
-      raw.map((r) => {
-        const d = new Date(r.timestamp);
-        return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
-      })
-    );
-    return { total: raw.length, perDay: raw.length / days.size };
+  const DAY = 86400000;
+
+  // Cups per day over the range, averaged over calendar days (like visits), and
+  // what went out in the last 24 hours.
+  const eating = $derived.by(() => {
+    if (!feederNames.length) return null;
+    const daily = food?.daily ?? [];
+    const total = daily.reduce((a, d) => a + d.cups, 0);
+    const days = spanDays(daily.length ? dayToLocalTime(daily[0].date) : null, rangeStartMs);
+    const since = Date.now() - DAY;
+    const last24 = (food?.feedings ?? [])
+      .filter((f) => new Date(f.timestamp).getTime() >= since)
+      .reduce((a, f) => a + (f.amount_cups ?? 0), 0);
+    return { perDay: days ? total / days : null, last24 };
   });
 
   const cards = $derived.by(() => {
-    const w = stats.weight;
-    const flt = stats.faults || { count: 0, last: null };
-    return [
+    const s = summary;
+    const out = [
       {
-        label: "Latest weight",
-        value: w.latest != null ? w.latest.toFixed(2) : "—",
-        unit: w.latest != null ? " lbs" : "",
-        delta:
-          w.change != null
-            ? {
-                cls: w.change > 0 ? "up" : w.change < 0 ? "down" : "flat",
-                text: `${w.change > 0 ? "▲" : w.change < 0 ? "▼" : "■"} ${Math.abs(w.change).toFixed(2)} lbs over range`,
-              }
-            : null,
+        label: "Weight",
+        value: s.latest ? s.latest.lbs.toFixed(2) : "—",
+        unit: s.latest ? " lbs" : "",
+        delta: s.change
+          ? {
+              cls: s.change.lbs > 0 ? "up" : s.change.lbs < 0 ? "down" : "flat",
+              text: `${fmtChange(s.change.lbs)} since ${fmtDay(s.change.sinceMs)}`,
+            }
+          : s.latest
+            ? { cls: "flat", text: `weighed ${fmtAgo(s.latest.ms)}` }
+            : { cls: "flat", text: "no readings in range" },
       },
       {
         label: "Bathroom visits",
-        value: visits ? visits.perDay.toFixed(1) : "—",
-        unit: visits ? " / day" : "",
-        delta: visits ? { cls: "flat", text: `${visits.total} in range` } : null,
-      },
-      {
-        label: "Faults",
-        value: flt.count ?? 0,
-        delta: flt.last
-          ? { cls: "up", text: `last: ${flt.last.action} · ${fmtDateTime(flt.last.timestamp)}` }
-          : { cls: "flat", text: "none recorded" },
+        value: s.perDay != null ? s.perDay.toFixed(1) : "—",
+        unit: s.perDay != null ? " / day" : "",
+        delta: {
+          cls: "flat",
+          text: s.visits
+            ? [`last ${fmtAgo(s.lastVisitMs)}`, s.medianSec != null && `${fmtSec(s.medianSec)} in box`]
+                .filter(Boolean)
+                .join(" · ")
+            : "none in range",
+        },
       },
     ];
-  });
-
-  // Food-hopper level as a compact sparkline (it's the feeder's food, not litter).
-  const hopper = $derived.by(() => {
-    const lv = foodLevels ?? [];
-    if (!lv.length) return null;
-    const pts = lv.map((l) => [new Date(l.timestamp).getTime(), l.level]);
-    pts.push([Date.now(), pts[pts.length - 1][1]]); // carry the last reading to now
-    const W = 120,
-      H = 28;
-    const xs = pts.map((p) => p[0]);
-    const minx = Math.min(...xs),
-      maxx = Math.max(...xs);
-    const path = pts
-      .map((p, i) => {
-        const x = maxx > minx ? ((p[0] - minx) / (maxx - minx)) * W : (i / Math.max(1, pts.length - 1)) * W;
-        const y = H - (p[1] / 100) * H;
-        return `${i ? "L" : "M"}${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(" ");
-    return { level: pts[pts.length - 1][1], path, W, H };
+    if (eating) {
+      out.push({
+        label: "Food",
+        value: eating.perDay != null ? eating.perDay.toFixed(2) : "—",
+        unit: " cups / day",
+        delta: { cls: "flat", text: `${eating.last24.toFixed(2)} cups in last 24h · ${feederNames.join(", ")}` },
+      });
+    } else {
+      out.push({
+        label: "Food",
+        value: "By hand",
+        delta: { cls: "flat", text: "no feeder assigned" },
+      });
+    }
+    return out;
   });
 </script>
 
@@ -80,13 +83,4 @@
       {/if}
     </div>
   {/each}
-  {#if hopper}
-    <div class="card">
-      <div class="label">Food hopper</div>
-      <div class="value">{hopper.level}<small>%</small></div>
-      <svg class="sparkline" viewBox="0 0 {hopper.W} {hopper.H}" preserveAspectRatio="none">
-        <path d={hopper.path} fill="none" />
-      </svg>
-    </div>
-  {/if}
 </section>

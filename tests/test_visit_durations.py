@@ -50,7 +50,7 @@ class VisitDurationDelayTest(unittest.TestCase):
 
     def test_delay_applied_per_visit(self):
         result = db.get_visit_durations()
-        by_cycle = {ts: dur for ts, dur in result["samples"]}
+        by_cycle = {ts: dur for ts, dur, _ in result["samples"]}
         # 600s gap - 7*60 = 180s
         self.assertEqual(by_cycle["2026-06-10T10:10:00+00:00"], 180)
         # 1200s gap - 15*60 = 300s  (was 720s when the old 7-min delay was used)

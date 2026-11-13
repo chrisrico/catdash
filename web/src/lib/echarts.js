@@ -37,6 +37,11 @@ export const PALETTES = {
     barFood: "rgba(87,217,119,0.4)",
     barCycle: "rgba(76,194,255,0.55)",
     rawDot: "rgba(139,151,167,0.4)",
+    // One fixed hue per cat, by its slot in /api/pets (see cats.js). Validated
+    // as a categorical set (lightness band, CVD separation) against the dark
+    // surface; keep in sync with --cat-N in app.css.
+    cats: ["#2f95dc", "#dc4f92", "#9a63ea", "#b07c10"],
+    unknownCat: "rgba(139,151,167,0.55)",
   },
   light: {
     accent: "#0969da",
@@ -50,6 +55,8 @@ export const PALETTES = {
     barFood: "rgba(26,127,55,0.38)",
     barCycle: "rgba(9,105,218,0.45)",
     rawDot: "rgba(87,96,106,0.35)",
+    cats: ["#0969da", "#bf3989", "#8250df", "#9a6700"],
+    unknownCat: "rgba(87,96,106,0.45)",
   },
 };
 

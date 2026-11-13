@@ -176,6 +176,52 @@ class WeighInAttributionTest(unittest.TestCase):
         self.assertEqual(self._times(SMALL), ["2026-10-06 10"])
         self.assertEqual(len(db.get_raw_weights()), 5)  # all cats: unfiltered
 
+    def test_pets_list_in_joining_order(self):
+        # Colour follows the cat: a newcomer goes last, whatever its name.
+        db.upsert_pets([{"id": "PET-new", "name": "Aaron"}])
+        pets = db.get_pets()
+        self.assertEqual([p["id"] for p in pets], [BIG, SMALL, "PET-new"])
+        self.assertEqual(
+            [p["first_seen"] for p in pets],
+            ["2026-06-15T10:00:00+00:00", "2026-10-06T10:00:04+00:00", None],
+        )
+
+    def test_unfiltered_weighins_name_their_cat(self):
+        # "All cats" charts one series per cat, so every row says whose it is.
+        owners = {r["timestamp"][:13]: r["pet_id"] for r in db.get_raw_weights()}
+        self.assertEqual(
+            owners,
+            {
+                "2026-01-01T10": BIG,
+                "2026-01-02T10": None,  # before SMALL was tracked, too light for BIG
+                "2026-10-06T10": SMALL,
+                "2026-10-06T12": BIG,
+                "2026-10-06T14": None,  # near neither cat
+            },
+        )
+
+    def test_activity_feed_tags_and_filters_weighins_by_cat(self):
+        with db.connect() as conn:
+            _event(conn, "2026-10-06T10:20:00+00:00", "Clean Cycle In Progress")
+        feed = db.get_activities()
+        self.assertEqual(
+            [(a["timestamp"][:13], a["pet_id"]) for a in feed if a["weight_lbs"] is None],
+            [("2026-10-06T10", None)],  # box events belong to no cat
+        )
+        self.assertEqual(
+            {a["timestamp"][:13]: a["pet_id"] for a in feed if a["weight_lbs"] is not None},
+            {r["timestamp"][:13]: r["pet_id"] for r in db.get_raw_weights()},
+        )
+        # A cat filter drops other cats' (and unknown) weigh-ins, keeps box events.
+        small = db.get_activities(pet_id=SMALL)
+        self.assertEqual(
+            [a["timestamp"][:13] for a in small],
+            ["2026-10-06T10", "2026-10-06T10"],  # the cycle and SMALL's weigh-in
+        )
+        # The limit counts rows after the cat filter, not before.
+        self.assertEqual(len(db.get_activities(pet_id=BIG, limit=1)), 1)
+        self.assertEqual(db.get_activities(pet_id=BIG, limit=1)[0]["pet_id"], BIG)
+
     def test_single_cat_owns_every_weighin(self):
         with db.connect() as conn:
             conn.execute("DELETE FROM pets WHERE id = ?", [SMALL])
@@ -193,10 +239,13 @@ class WeighInAttributionTest(unittest.TestCase):
             # BIG's must not inherit BIG.
             _event(conn, "2026-10-06T12:25:00+00:00", "Cat Detected")
             _event(conn, "2026-10-06T12:43:00+00:00", "Clean Cycle In Progress")
-        cycles = lambda pet: [ts for ts, _ in db.get_visit_durations(pet_id=pet)["samples"]]  # noqa: E731
+        cycles = lambda pet: [ts for ts, _, _ in db.get_visit_durations(pet_id=pet)["samples"]]  # noqa: E731
         self.assertEqual(cycles(SMALL), ["2026-10-06T10:20:00+00:00"])
         self.assertEqual(cycles(BIG), ["2026-10-06T12:20:00+00:00"])
         self.assertEqual(len(cycles(None)), 3)
+        # Unfiltered, each sample names its cat; the scale-shy visit names none.
+        owners = [o for _, _, o in db.get_visit_durations()["samples"]]
+        self.assertEqual(owners, [SMALL, BIG, None])
 
 
 class InvalidWeighInAttributionTest(unittest.TestCase):

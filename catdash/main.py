@@ -214,9 +214,12 @@ def api_activities(
     end: str | None = Query(None),
     limit: int = Query(200, ge=1, le=2000),
     types: str | None = Query(None, description="Comma-separated category keys"),
+    pet_id: str | None = Query(None, description="Only this cat's weigh-ins (box events stay)"),
 ) -> list[dict]:
     categories = [t for t in types.split(",") if t] if types else None
-    return db.get_activities(start=start, end=end, limit=limit, categories=categories)
+    return db.get_activities(
+        start=start, end=end, limit=limit, categories=categories, pet_id=pet_id
+    )
 
 
 @app.get("/api/feedings")

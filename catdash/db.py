@@ -580,8 +580,19 @@ def _feeder_filter(
 
 
 def get_pets() -> list[dict[str, Any]]:
+    """Cats in the order they joined (first weight reading; never-weighed last),
+    then by name. The dashboard colours each cat by this position, so it must
+    not shift when a new cat arrives — alphabetical order would repaint them.
+    `first_seen` (that first reading) lets per-day rates for a cat who joined
+    part-way through a range average over the days it was actually here."""
     with connect() as conn:
-        rows = conn.execute("SELECT id, name FROM pets ORDER BY name").fetchall()
+        rows = conn.execute(
+            """SELECT id, name, first_seen FROM (
+                 SELECT id, name, (SELECT MIN(timestamp) FROM weight_readings w
+                                   WHERE w.pet_id = pets.id) AS first_seen
+                 FROM pets)
+               ORDER BY first_seen IS NULL, first_seen, name"""
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -691,6 +702,19 @@ def _attribute_weighins(
     return out
 
 
+def _attribution_refs(conn: sqlite3.Connection) -> tuple[list[sqlite3.Row], list[str]]:
+    """What _attribute_weighins matches against: curated readings + every pet.
+
+    Readings flagged invalid are bad measurements: they'd drag the
+    closest-weight fallback toward the wrong cat, so they don't serve as a
+    reference (their raw twins still get attributed, and still listed)."""
+    curated = conn.execute(
+        "SELECT pet_id, timestamp, weight_lbs FROM weight_readings WHERE invalid_at IS NULL"
+    ).fetchall()
+    pet_ids = [r["id"] for r in conn.execute("SELECT id FROM pets")]
+    return curated, pet_ids
+
+
 def _attributed_weighins(
     where: str = "", params: list[Any] | None = None
 ) -> list[tuple[dict[str, Any], str | None]]:
@@ -702,14 +726,7 @@ def _attributed_weighins(
                 {_and(where, "weight_lbs IS NOT NULL")} ORDER BY timestamp""",
             params or [],
         ).fetchall()
-        # Readings flagged invalid are bad measurements: they'd drag the
-        # closest-weight fallback toward the wrong cat, so they don't serve as
-        # a reference (their raw twins still get attributed, and still listed).
-        curated = conn.execute(
-            "SELECT pet_id, timestamp, weight_lbs FROM weight_readings "
-            "WHERE invalid_at IS NULL"
-        ).fetchall()
-        pet_ids = [r["id"] for r in conn.execute("SELECT id FROM pets")]
+        curated, pet_ids = _attribution_refs(conn)
     attributed = _attribute_weighins(raw, curated, pet_ids)
     return list(zip((_with_invalid(r) for r in raw), attributed))
 
@@ -717,21 +734,17 @@ def _attributed_weighins(
 def get_raw_weights(
     start: str | None = None, end: str | None = None, pet_id: str | None = None
 ) -> list[dict[str, Any]]:
-    """Raw weigh-ins parsed from the activity stream — every one, or only those
-    attributed to `pet_id` (see _attribute_weighins).
+    """Raw weigh-ins parsed from the activity stream, each tagged with the
+    `pet_id` it's attributed to (None if no cat fits; see _attribute_weighins) —
+    every one, or only `pet_id`'s.
 
     Includes weigh-ins marked invalid (flagged `invalid: true`) so the dashboard
     can still list and restore them; callers charting weight must skip those."""
-    where, params = _range("timestamp", start, end)
-    if pet_id:
-        return [r for r, owner in _attributed_weighins(where, params) if owner == pet_id]
-    with connect() as conn:
-        rows = conn.execute(
-            f"""SELECT id, timestamp, weight_lbs, invalid_at FROM activities
-                {_and(where, "weight_lbs IS NOT NULL")} ORDER BY timestamp""",
-            params,
-        ).fetchall()
-    return [_with_invalid(r) for r in rows]
+    return [
+        {**r, "pet_id": owner}
+        for r, owner in _attributed_weighins(*_range("timestamp", start, end))
+        if not pet_id or owner == pet_id
+    ]
 
 
 def _with_invalid(row: sqlite3.Row) -> dict[str, Any]:
@@ -776,11 +789,13 @@ def set_weigh_in_invalid(activity_id: int, invalid: bool) -> dict[str, Any] | No
                 (ts + _CURATED_MATCH_WINDOW).isoformat(),
             ],
         )
+        [owner] = _attribute_weighins([row], *_attribution_refs(conn))
     return {
         "id": row["id"],
         "timestamp": row["timestamp"],
         "weight_lbs": row["weight_lbs"],
         "invalid": invalid,
+        "pet_id": owner,
     }
 
 
@@ -850,17 +865,37 @@ def get_activities(
     end: str | None = None,
     limit: int = 200,
     categories: list[str] | None = None,
+    pet_id: str | None = None,
 ) -> list[dict[str, Any]]:
+    """Newest-first activity feed. Weigh-in rows carry the `pet_id` they're
+    attributed to (None on every other row: box events belong to no cat).
+    With `pet_id`, other cats' (and unattributable) weigh-ins drop out but the
+    shared box events stay."""
     where, params = _range("timestamp", start, end)
     if categories and (clause := _category_clause(categories)):
         where = f"{where} AND {clause}" if where else f" WHERE {clause}"
     with connect() as conn:
+        # Filtering by cat happens after attribution (in Python), so the SQL
+        # LIMIT can't apply until then.
         rows = conn.execute(
             f"""SELECT id, timestamp, action, weight_lbs, invalid_at FROM activities
-                {where} ORDER BY timestamp DESC LIMIT ?""",
-            [*params, limit],
+                {where} ORDER BY timestamp DESC"""
+            + ("" if pet_id else " LIMIT ?"),
+            params if pet_id else [*params, limit],
         ).fetchall()
-    return [_with_invalid(r) for r in rows]
+        weighed = [r for r in rows if r["weight_lbs"] is not None]
+        owners = dict(
+            zip((r["id"] for r in weighed), _attribute_weighins(weighed, *_attribution_refs(conn)))
+        )
+    out = []
+    for r in rows:
+        owner = owners.get(r["id"])
+        if pet_id and r["weight_lbs"] is not None and owner != pet_id:
+            continue
+        out.append({**_with_invalid(r), "pet_id": owner})
+        if len(out) >= limit:
+            break
+    return out
 
 
 def get_faults(
@@ -878,7 +913,7 @@ def get_feedings(
     where, params = _feeder_filter(*_range("timestamp", start, end), pet_id)
     with connect() as conn:
         rows = conn.execute(
-            f"""SELECT timestamp, type, amount_cups, name FROM feedings
+            f"""SELECT feeder_id, timestamp, type, amount_cups, name FROM feedings
                 {where} ORDER BY timestamp DESC LIMIT ?""",
             [*params, limit],
         ).fetchall()
@@ -907,7 +942,7 @@ def get_food_levels(
     where, params = _feeder_filter(*_range("timestamp", start, end), pet_id)
     with connect() as conn:
         rows = conn.execute(
-            f"SELECT timestamp, level FROM food_level{where} ORDER BY timestamp",
+            f"SELECT feeder_id, timestamp, level FROM food_level{where} ORDER BY timestamp",
             params,
         ).fetchall()
     return [dict(r) for r in rows]
@@ -920,26 +955,19 @@ def _parse_ts(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def _pairs_for_pet(
-    pairs: list[tuple[datetime, float]], pet_id: str
-) -> list[tuple[datetime, float]]:
-    """Keep the (cycle, gap) visits whose weigh-in belongs to `pet_id`: the
-    latest weigh-in within the visit itself (Cat Detected -> clean cycle, with a
-    minute of slack before detection). Visits with no weigh-in (cat never settled
-    on the scale) can't be attributed and drop out — they must not inherit an
-    earlier visit's cat."""
+def _pair_owners(pairs: list[tuple[datetime, float]]) -> list[str | None]:
+    """The cat behind each (cycle, gap) visit: whoever made the latest weigh-in
+    within the visit itself (Cat Detected -> clean cycle, with a minute of slack
+    before detection). A visit with no weigh-in (cat never settled on the scale)
+    can't be attributed — it must not inherit an earlier visit's cat."""
     weighins = _attributed_weighins()
     times = [_parse_ts(r["timestamp"]) for r, _ in weighins]
-    kept = []
+    owners: list[str | None] = []
     for when, gap in pairs:
         i = bisect_right(times, when)  # weighins[i - 1] is the latest at/before `when`
-        if (
-            i > 0
-            and (when - times[i - 1]).total_seconds() <= gap + 60
-            and weighins[i - 1][1] == pet_id
-        ):
-            kept.append((when, gap))
-    return kept
+        ok = i > 0 and (when - times[i - 1]).total_seconds() <= gap + 60
+        owners.append(weighins[i - 1][1] if ok else None)
+    return owners
 
 
 def get_visit_durations(
@@ -985,8 +1013,10 @@ def get_visit_durations(
                     pairs.append((when, gap))
             last_detect = None
 
-    if pet_id and pairs:
-        pairs = _pairs_for_pet(pairs, pet_id)
+    owners = _pair_owners(pairs) if pairs else []
+    if pet_id:
+        kept = [(p, o) for p, o in zip(pairs, owners) if o == pet_id]
+        pairs, owners = [p for p, _ in kept], [o for _, o in kept]
 
     if not pairs:
         return {"count": 0, "median_sec": None, "mean_sec": None}
@@ -1016,22 +1046,23 @@ def get_visit_durations(
     # Drop zero-length results (gap <= wait time): pairing artifacts / near-instant
     # detections, not real time-in-box.
     samples = [
-        (when, dur)
-        for when, gap in pairs
+        (when, dur, owner)
+        for (when, gap), owner in zip(pairs, owners)
         if round(dur := max(0.0, gap - wait_at(when) * 60)) > 0
     ]
     if not samples:
         return {"count": 0, "median_sec": None, "mean_sec": None, "samples": []}
-    durations = sorted(d for _, d in samples)
+    durations = sorted(d for _, d, _ in samples)
     n = len(durations)
     median = durations[n // 2] if n % 2 else (durations[n // 2 - 1] + durations[n // 2]) / 2
     return {
         "count": n,
         "median_sec": round(median),
         "mean_sec": round(sum(durations) / n),
-        # Per-visit (cycle timestamp, seconds) so the dashboard can bucket the
-        # durations into a range band alongside the visit-count bars.
-        "samples": [[when.isoformat(), round(dur)] for when, dur in samples],
+        # Per-visit (cycle timestamp, seconds, attributed pet_id or None) so the
+        # dashboard can bucket the durations into a range band alongside the
+        # visit-count bars, and split them per cat.
+        "samples": [[when.isoformat(), round(dur), owner] for when, dur, owner in samples],
     }
 
 

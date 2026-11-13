@@ -28,5 +28,28 @@ can have no feeder at all; the UI then hides the food series.
 - Unassigned feeder = shared (it shows for every cat) rather than "nobody's", so
   the single-cat / never-configured case behaves the same as before.
 
+## Multi-cat dashboard (2026-11-13)
+
+"All cats" is an overview (a card + a weight line per cat, visits stacked by
+cat, a Household section for the box and feeders), not a pooled view. Gotchas:
+
+- **Never pool two cats' weigh-ins.** `rejectWeightOutliers` uses a rolling
+  median with 15% tolerance: Satoshi (~11 lb) and Lilybug (~8 lb) differ ~30%, so
+  pooled, the minority cat's readings were silently discarded as outliers and the
+  old "All cats" weight line was really just Satoshi. Filter per cat first
+  (`cats.js trendPoints`).
+- **Old stat cards blended cats.** `/api/stats` weight `change` was the first
+  reading of one cat minus the latest of another (−2.25 lbs), labelled "over
+  range" though stats ignore range. Weight change is now computed client-side per
+  cat over the loaded range; `/api/stats` is only used household-wide.
+- **ECharts stacks bars by data index, not x value.** Per-cat visit series with
+  different bucket sets misalign (segments float on the wrong bars). Every
+  stacked series gets the same zero-filled bucket list (HabitsChart byCat).
+- **Visits/day averages over calendar days**, not days with a visit: Lilybug
+  wasn't weighed Oct 10–28, and days-with-visits made her look like 1.7/day.
+- **Cat colour = join order** (`get_pets` orders by first weight reading), so a
+  new cat never repaints the existing ones. Palette validated with the dataviz
+  validator; `--cat-N` in app.css mirrors `cats` in echarts.js.
+
 ## Change log
 - 2026-10-07 → per-cat feeders + weigh-in attribution → (see `git log --grep=feeder`)
