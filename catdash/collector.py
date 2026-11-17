@@ -41,6 +41,11 @@ _FEEDING_PAGE = 5000
 # simply returns everything.
 _ACTIVITY_START = "2020-01-01"
 
+# getLitterRobot4Activity rejects a limit above this (TimestreamQueryValidationError,
+# "must be an integer between 1 and 10000"), returning no rows at all. Rows come
+# back newest-first, so the cap only truncates the oldest part of a big backfill.
+_ACTIVITY_MAX_LIMIT = 10000
+
 _WEIGHT_RE = re.compile(r"([\d]+(?:\.[\d]+)?)\s*lbs", re.IGNORECASE)
 
 
@@ -94,10 +99,18 @@ async def _fetch_activities(
     data = await robot._post(  # noqa: SLF001
         json={
             "query": query,
-            "variables": {"serial": robot.serial, "start": start, "limit": limit},
+            "variables": {
+                "serial": robot.serial,
+                "start": start,
+                "limit": max(1, min(limit, _ACTIVITY_MAX_LIMIT)),
+            },
         }
     )
-    rows = (data or {}).get("data", {}).get("getLitterRobot4Activity") or []
+    # A rejected query comes back as `errors` with null data: raise so the caller
+    # logs it, rather than quietly storing "0 new activities" every run.
+    if (data or {}).get("errors"):
+        raise RuntimeError(f"getLitterRobot4Activity failed: {data['errors']}")
+    rows = ((data or {}).get("data") or {}).get("getLitterRobot4Activity") or []
     out: list[dict] = []
     for raw in rows:
         try:

@@ -2,6 +2,16 @@
 
 Decision log / gotchas that git history can't tell you. Read before proposing approaches.
 
+## Whisker activity limit (2026-11-17)
+
+- **`getLitterRobot4Activity` caps `limit` at 10000** (enforced from ~2026-11-13;
+  50000 had worked before). Over the cap it returns `errors` + null data, and
+  the collector used to treat that as "0 new activities", so litter visits
+  silently stopped for 4 days while weights (a different endpoint) kept coming.
+  Now clamped, and GraphQL errors raise. See `tests/test_activity_fetch.py`.
+- Rows come back **newest-first**, so a limit truncates the *oldest* rows. A
+  from-scratch backfill only gets the latest 10000 (~a year at ~30 rows/day).
+
 ## Per-cat data (2026-10-07)
 
 Account: Satoshi (~11 lb) + Lilybug (~7.5 lb, joined ~Oct 2026), ONE shared

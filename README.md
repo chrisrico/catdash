@@ -151,7 +151,7 @@ All via environment variables (see [`.env.example`](.env.example)):
 | `PUID` / `PGID`                      | `1000` | Host user/group to run the container as (compose only) — set to the owner of `DATA_DIR` (`id -u` / `id -g`) |
 | `PORT`                               | `8080` | Dashboard port |
 | `TZ`                                 | _(host)_ | Timezone for log timestamps; defaults to the host's (via the `/etc/localtime` mount) — set to override |
-| `ACTIVITY_LIMIT`                     | `50000` | Max activity rows requested per robot per run (the first backfill is large; later runs are incremental) |
+| `ACTIVITY_LIMIT`                     | `10000` | Max activity rows requested per robot per run, capped at the API's limit of 10000 (the first backfill is large; later runs are incremental) |
 | `WEIGHT_LIMIT`                       | `5000` | Per-pet weight measurements per run |
 | `INSIGHT_DAYS`                       | `365` | Days of daily clean-cycle history requested (auto-clamped to the robot's setup date) |
 | `DATA_DIR`                           | _(named volume)_ | Host folder for the DB (compose only); unset → a Docker-managed volume |

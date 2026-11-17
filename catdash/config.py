@@ -63,7 +63,7 @@ def get_settings() -> Settings:
         password=os.environ.get("WHISKER_PASSWORD") or "",
         collect_interval_hours=float(os.environ.get("COLLECT_INTERVAL_HOURS") or 6),
         refresh_cooldown_minutes=_int("REFRESH_COOLDOWN_MINUTES", 10),
-        activity_limit=_int("ACTIVITY_LIMIT", 50000),
+        activity_limit=_int("ACTIVITY_LIMIT", 10000),
         weight_limit=_int("WEIGHT_LIMIT", 5000),
         insight_days=_int("INSIGHT_DAYS", 365),
         db_path=os.environ.get("DB_PATH") or "data/catdash.db",
