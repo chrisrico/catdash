@@ -16,6 +16,10 @@
 # before building — a repeat run is a no-op unless --force.
 # Uncommitted changes are never deployed: commit first.
 #
+# Local deploys: run on the host itself and the same steps run directly in
+# $HOME instead of over SSH. That happens when DEPLOY_HOST is "local" or
+# "localhost", or names this machine (its short hostname matches `hostname -s`).
+#
 # Overrides (env): DEPLOY_HOST (ssh target, default fworkai), DEPLOY_UNIT
 # (systemd user unit / container name, default catdash), DEPLOY_IMAGE
 # (default localhost/catdash), DEPLOY_BRANCH (default main).
@@ -44,7 +48,17 @@ done
 say()  { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 ok()   { printf '\033[1;32m ✓\033[0m %s\n' "$*"; }
 fail() { printf '\033[1;31m ✗\033[0m %s\n' "$*" >&2; exit 1; }
-remote() { ssh -o BatchMode=yes -o ConnectTimeout=8 "$HOST" "$@"; }
+# Deploying to the machine we're on? Then "remote" commands run locally, in
+# $HOME like an ssh session would (the unit dir path is relative to it).
+case "$HOST" in
+  local|localhost|127.0.0.1) LOCAL=1 ;;
+  *) if [ "${HOST%%.*}" = "$(hostname -s 2>/dev/null || hostname)" ]; then LOCAL=1; else LOCAL=0; fi ;;
+esac
+if [ "$LOCAL" = 1 ]; then
+  remote() { (cd "$HOME" && bash -c "$*"); }
+else
+  remote() { ssh -o BatchMode=yes -o ConnectTimeout=8 "$HOST" "$@"; }
+fi
 # Is the host's copy of the quadlet unit identical to ours?
 unit_current() { remote "diff -q $REMOTE_UNIT_DIR/$(basename "$UNIT_FILE") -" < "$UNIT_FILE" >/dev/null 2>&1; }
 # What commit the host's image/container was built from (its OCI revision label).
@@ -61,7 +75,11 @@ SHA="$(git rev-parse HEAD)"
 SHORT="${SHA:0:7}"
 ok "on $BRANCH at $SHORT: $(git log -1 --format=%s)"
 
-remote true 2>/dev/null || fail "can't ssh to $HOST (is Tailscale up?)"
+if [ "$LOCAL" = 1 ]; then
+  ok "deploying locally (this machine is $(hostname -s 2>/dev/null || hostname)); no ssh"
+else
+  remote true 2>/dev/null || fail "can't ssh to $HOST (is Tailscale up?)"
+fi
 remote "command -v podman >/dev/null" || fail "podman is not installed on $HOST"
 RUNNING_IMAGE="$(remote "podman inspect $UNIT --format '{{.Image}}' 2>/dev/null" || true)"
 RUNNING_REV=""; [ -n "$RUNNING_IMAGE" ] && RUNNING_REV="$(revision_of "$RUNNING_IMAGE")"

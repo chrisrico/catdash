@@ -297,7 +297,8 @@ revision label) and the unit file is current, it stops before building;
 state, what the host runs, whether the unit file is current); `--build-only`
 builds and tags without installing. The
 SSH host, unit name, image, and branch are overridable with `DEPLOY_HOST`,
-`DEPLOY_UNIT`, `DEPLOY_IMAGE`, `DEPLOY_BRANCH`.
+`DEPLOY_UNIT`, `DEPLOY_IMAGE`, `DEPLOY_BRANCH`. Run it on the host itself (or
+set `DEPLOY_HOST=local`) and it deploys locally, with no SSH.
 
 The unit deliberately has no `AutoUpdate=registry`: that would replace the
 locally built image with the public one from GHCR. The
