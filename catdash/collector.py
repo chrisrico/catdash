@@ -3,8 +3,9 @@
 One `collect()` does:
   1. Connect (loading robots + pets).
   2. For each pet: upsert the profile and its curated weight history.
-  3. For each Litter-Robot: upsert the full activity stream (with raw weigh-ins
-     parsed out) and the daily clean-cycle counts from insights.
+  3. For each Litter-Robot: upsert its activity stream (with raw weigh-ins
+     parsed out) and its daily clean-cycle counts from insights, both tagged
+     with the robot so two boxes' data never merge or overwrite each other.
   4. For each Feeder-Robot: upsert meal/snack feedings and snapshot the hopper
      food level.
 
@@ -124,6 +125,12 @@ async def _fetch_activities(
         except Exception:  # noqa: BLE001
             continue  # tolerant: skip any unparseable row
     return out
+
+
+def _setup_at(robot: object) -> str | None:
+    """The robot's setupDateTime (ISO-8601), when Whisker reports one."""
+    setup = (getattr(robot, "_data", None) or {}).get("setupDateTime")
+    return str(setup) if setup else None
 
 
 def _insight_request(latest_date: str | None, full_days: int, margin: int = 2) -> int:
@@ -293,11 +300,21 @@ async def collect() -> dict:
         new_weights = db.upsert_weight_readings(weight_rows)
 
         # ---- Incremental cursors: only fetch items newer than what's stored ----
-        # On a first run these are None/early, so the whole history backfills;
-        # afterwards each type resumes just after its latest stored timestamp.
-        activity_start = (
-            _incremental_start_date(db.latest_activity_timestamp()) or _ACTIVITY_START
+        # Each is per unit: on a unit's first run it's None/early, so its whole
+        # history backfills; afterwards it resumes just after that unit's latest
+        # stored timestamp. (A shared cursor would skip a newly added unit's
+        # history, and let one unit's failed fetch hide behind the other's data.)
+        #
+        # Litter-Robots: record each unit. Wait-time history recorded before
+        # robots were told apart belongs to the original box — the oldest.
+        litter = [r for r in account.robots if hasattr(r, "get_activity_history")]
+        db.upsert_litter_robots(
+            {"id": str(r.id), "name": r.name, "serial": r.serial, "setup_at": _setup_at(r)}
+            for r in litter
         )
+        if litter:
+            by_age = sorted(litter, key=lambda r: (_setup_at(r) is None, _setup_at(r) or "", str(r.id)))
+            db.claim_legacy_wait_times(str(by_age[0].id))
         # Feeders: record each unit (its cat assignment lives in the DB, set from
         # the dashboard). While there's exactly one, it owns any hopper snapshots
         # stored before feeders were tracked. (Legacy feedings are claimed row by
@@ -308,18 +325,10 @@ async def collect() -> dict:
         )
         if len(feeder_robots) == 1:
             db.claim_legacy_food_levels(str(feeder_robots[0].id))
-        # Daily cycle counts: refresh only the days since the last stored one
-        # (plus margin) once we have history; full window on a first run.
-        insight_request = _insight_request(db.latest_usage_date(), settings.insight_days)
-        logger.info(
-            "collecting from cursors: activities>=%s, insight_days=%s",
-            activity_start,
-            insight_request,
-        )
 
         # ---- Litter-Robots (activity + cycles) and Feeder-Robots (feedings) ----
         activity_rows: list[dict] = []
-        usage_rows: list[dict] = []
+        usage_days = 0
         feeding_rows: list[dict] = []
         litter_robots = 0
         feeders = 0
@@ -327,13 +336,33 @@ async def collect() -> dict:
         for robot in account.robots:
             if hasattr(robot, "get_activity_history"):  # Litter-Robot
                 litter_robots += 1
+                robot_id = str(robot.id)
                 # Snapshot the current wait time (stored only on change) so we can
                 # later derive each visit's duration — the API never reports what
                 # the wait time was historically, so we have to start recording it.
-                db.record_wait_time(getattr(robot, "clean_cycle_wait_time_minutes", None))
+                db.record_wait_time(
+                    robot_id, getattr(robot, "clean_cycle_wait_time_minutes", None)
+                )
+                activity_start = (
+                    _incremental_start_date(db.latest_activity_timestamp(robot_id))
+                    or _ACTIVITY_START
+                )
+                # Daily cycle counts: refresh only the days since the last stored
+                # one (plus margin) once we have history; full window on a first run.
+                insight_request = _insight_request(
+                    db.latest_usage_date(robot_id), settings.insight_days
+                )
+                logger.info(
+                    "litter-robot %s (%s): activities>=%s, insight_days=%s",
+                    robot.name,
+                    robot.serial,
+                    activity_start,
+                    insight_request,
+                )
                 try:
                     activity_rows.extend(
-                        await _fetch_activities(
+                        {**row, "robot_id": robot_id}
+                        for row in await _fetch_activities(
                             robot, settings.activity_limit, activity_start
                         )
                     )
@@ -344,8 +373,12 @@ async def collect() -> dict:
                     try:
                         insight = await _collect_insight(robot, insight_request)
                         if insight is not None:
-                            for day, cycles in insight.cycle_history:
-                                usage_rows.append({"date": day.isoformat(), "cycles": cycles})
+                            days = [
+                                {"date": day.isoformat(), "cycles": cycles}
+                                for day, cycles in insight.cycle_history
+                            ]
+                            db.upsert_daily_usage(robot_id, days)
+                            usage_days += len(days)
                         else:
                             logger.warning(
                                 "insight returned only zeros for %s; keeping stored counts",
@@ -372,7 +405,13 @@ async def collect() -> dict:
                     logger.exception("feeder collection failed for %s", robot.serial)
 
         new_activities = db.upsert_activities(activity_rows)
-        db.upsert_daily_usage(usage_rows)
+        if litter:
+            # Legacy rows Whisker no longer returns (its activity history now
+            # reaches back ~13 months) can't be claimed by a re-fetch. Those from
+            # before the second robot was set up can only be the oldest robot's.
+            db.claim_legacy_activities(
+                str(by_age[0].id), _setup_at(by_age[1]) if len(by_age) > 1 else None
+            )
         new_feedings = db.upsert_feedings(feeding_rows)
 
         summary = {
@@ -384,7 +423,7 @@ async def collect() -> dict:
             "weights_new": new_weights,
             "activities_fetched": len(activity_rows),
             "activities_new": new_activities,
-            "usage_days": len(usage_rows),
+            "usage_days": usage_days,
             "feedings_fetched": len(feeding_rows),
             "feedings_new": new_feedings,
             "food_level_changed": food_level_changed,

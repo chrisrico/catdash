@@ -168,8 +168,10 @@ The dashboard is built on a small JSON API you can also use directly:
 - `POST /api/weigh-ins/{id}/invalid` — body `{"invalid": true|false}`: flag a raw
   weigh-in (`id` from `/api/weights` `raw` or `/api/activities`) as invalid, or
   restore it. Its curated twin (same weight, seconds later) is flagged with it.
-- `GET /api/usage?start=&end=` — daily cycles + weigh-ins
-- `GET /api/activities?start=&end=&limit=` — litter-box activity feed
+- `GET /api/usage?start=&end=` — daily cycles + weigh-ins, summed across Litter-Robots
+- `GET /api/activities?start=&end=&limit=` — litter-box activity feed; each row
+  carries `robot_id` / `robot_name` (the Litter-Robot that logged it)
+- `GET /api/litter-robots` — Litter-Robot units (id, name, serial, setup date)
 - `GET /api/feeders` — feeder units and the cat each is assigned to (`pet_id` null = shared)
 - `PUT /api/feeders/{id}/pet` — assign a feeder to a cat (`{"pet_id": "..."}`), or
   `{"pet_id": null}` to share it among all cats
@@ -337,6 +339,11 @@ weigh-ins** series in its legend.
 With a single cat, every weigh-in belongs to that cat. With multiple cats, Whisker's
 own per-pet attribution is used, so each cat gets its own series automatically.
 
+With more than one Litter-Robot, every activity row, daily cycle count and
+wait-time snapshot is stored against the robot that reported it: cycles and
+weigh-ins are summed across boxes, a visit is paired only within one box, and the
+activity feed gains a Robot column.
+
 ## History & backfill
 
 How far back Whisker still has data varies a lot by source, and the first
@@ -347,7 +354,8 @@ collection grabs the maximum of each automatically:
   (`pylitterbot` itself only exposes the last 24h, so the collector queries the
   feeding history directly.)
 - **Activity** (clean cycles, raw weigh-ins, litter dispensed — the app's
-  "Download Data" stream) — fetched back to the robot's setup date. The trick is
+  "Download Data" stream) — fetched back to the robot's setup date, or about
+  13 months, whichever is shorter (Whisker's retention as of 2026-12). The trick is
   passing an explicit `startTimestamp`; without one the API returns only a recent
   slice, which is why the default looks like ~a week of retention.
 - **Daily clean cycles** — fetched back to the litter robot's setup date

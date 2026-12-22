@@ -54,7 +54,7 @@
     <div class="house-row">
       <span>Faults</span>
       <span class:bad={fault.count > 0}>
-        {fault.count}{#if fault.last}{" · "}last {fault.last.action}, {fmtDateTime(fault.last.timestamp)}{/if}
+        {fault.count}{#if fault.last}{" · "}last {fault.last.action}{#if fault.last.robot_name}{" "}({fault.last.robot_name}){/if}, {fmtDateTime(fault.last.timestamp)}{/if}
       </span>
     </div>
   </div>

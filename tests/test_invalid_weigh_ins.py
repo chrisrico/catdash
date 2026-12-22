@@ -38,9 +38,9 @@ class InvalidWeighInTest(unittest.TestCase):
             conn.execute("DELETE FROM weight_readings")
         db.upsert_activities(
             [
-                {"timestamp": RAW_TS, "action": "Pet Weight Recorded: 11.03 lbs", "weight_lbs": 11.03},
-                {"timestamp": "2026-06-16T22:40:00+00:00", "action": "Clean Cycle In Progress"},
-                {"timestamp": "2026-06-17T03:00:00+00:00", "action": "Pet Weight Recorded: 10.9 lbs", "weight_lbs": 10.9},
+                {"robot_id": "lr1", "timestamp": RAW_TS, "action": "Pet Weight Recorded: 11.03 lbs", "weight_lbs": 11.03},
+                {"robot_id": "lr1", "timestamp": "2026-06-16T22:40:00+00:00", "action": "Clean Cycle In Progress"},
+                {"robot_id": "lr1", "timestamp": "2026-06-17T03:00:00+00:00", "action": "Pet Weight Recorded: 10.9 lbs", "weight_lbs": 10.9},
             ]
         )
         db.upsert_weight_readings(
@@ -99,7 +99,7 @@ class InvalidWeighInTest(unittest.TestCase):
         row = self._raw()
         db.set_weigh_in_invalid(row["id"], True)
         new = db.upsert_activities(
-            [{"timestamp": RAW_TS, "action": "Pet Weight Recorded: 11.03 lbs", "weight_lbs": 11.03}]
+            [{"robot_id": "lr1", "timestamp": RAW_TS, "action": "Pet Weight Recorded: 11.03 lbs", "weight_lbs": 11.03}]
         )
         db.upsert_weight_readings([{"pet_id": "p1", "timestamp": CURATED_TS, "weight_lbs": 11.03}])
         self.assertEqual(new, 0)

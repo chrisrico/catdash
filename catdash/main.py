@@ -181,6 +181,12 @@ def api_weights(
     }
 
 
+@app.get("/api/litter-robots")
+def api_litter_robots() -> list[dict]:
+    """Litter-Robot units seen by the collector (activity rows carry robot_id)."""
+    return db.get_litter_robots()
+
+
 @app.get("/api/feeders")
 def api_feeders() -> list[dict]:
     """Feeder units and the cat each is assigned to (pet_id null = shared)."""

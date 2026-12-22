@@ -5,19 +5,25 @@ Tables:
   - weight_readings  : curated, SmartScale-attributed per-pet weights
                        (from pet.fetch_weight_history). This is the clean,
                        multi-cat weight series that drives the weight chart.
+  - litter_robots    : Litter-Robot units (id, name, serial, setup date).
   - activities       : the full robot activity/usage stream
                        (from robot.get_activity_history) — cat detections,
-                       clean cycles, litter dispensed, and raw weigh-ins.
-  - daily_usage      : authoritative daily clean-cycle counts (from get_insight).
+                       clean cycles, litter dispensed, and raw weigh-ins —
+                       tagged with the Litter-Robot that logged it.
+  - daily_usage      : authoritative daily clean-cycle counts (from get_insight),
+                       one row per Litter-Robot per day; readers sum them.
   - feeders          : Feeder-Robot units, each optionally assigned to the pet
                        that eats from it (pet_id NULL = shared by every cat).
   - feedings         : Feeder-Robot meal/snack events (timestamp, cups, name),
                        tagged with the feeder that dispensed them.
   - food_level       : Feeder-Robot hopper level snapshots over time, per feeder.
-  - wait_time        : Litter-Robot clean-cycle wait-time (delay) over time —
-                       known history seeded at init (see _wait_time_history) plus
-                       live snapshots on change (record_wait_time), so each
+  - wait_time        : each Litter-Robot's clean-cycle wait-time (delay) over
+                       time — known history seeded at init (see _wait_time_history)
+                       plus live snapshots on change (record_wait_time), so each
                        visit's duration is scored against the delay then in effect.
+
+robot_id NULL marks a legacy row stored before Litter-Robots were told apart
+(see _migrate_litter_robot_tables); each robot claims its own as it re-fetches.
   - push_subscriptions : browsers subscribed to Web Push (push.py) — what
                        pushManager.subscribe() returned, keyed by endpoint.
   - watchdog_events  : what the stuck-robot watchdog did and when (watchdog.py):
@@ -66,24 +72,37 @@ CREATE TABLE IF NOT EXISTS weight_readings (
 );
 CREATE INDEX IF NOT EXISTS idx_weight_pet_ts ON weight_readings(pet_id, timestamp);
 
+CREATE TABLE IF NOT EXISTS litter_robots (
+    id          TEXT PRIMARY KEY,        -- Whisker Litter-Robot id
+    name        TEXT,
+    serial      TEXT,
+    setup_at    TEXT,                    -- setupDateTime, ISO-8601
+    updated_at  TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS activities (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    robot_id    TEXT,                    -- NULL only for unclaimed legacy rows
     timestamp   TEXT NOT NULL,           -- ISO-8601 UTC of the event
     action      TEXT NOT NULL,           -- human label, e.g. "Cat Detected"
     weight_lbs  REAL,                    -- parsed when action is a weigh-in
     inserted_at TEXT NOT NULL,
     invalid_at  TEXT,                    -- weigh-ins only: set when marked invalid
-    UNIQUE (timestamp, action)
+    UNIQUE (robot_id, timestamp, action)
 );
 CREATE INDEX IF NOT EXISTS idx_activities_ts ON activities(timestamp);
+CREATE INDEX IF NOT EXISTS idx_activities_robot_ts ON activities(robot_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_activities_weight ON activities(weight_lbs)
     WHERE weight_lbs IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS daily_usage (
-    date        TEXT PRIMARY KEY,        -- YYYY-MM-DD (robot local day)
+    robot_id    TEXT,                    -- NULL only for legacy rows (see upsert_daily_usage)
+    date        TEXT NOT NULL,           -- YYYY-MM-DD (robot local day)
     cycles      INTEGER,
-    updated_at  TEXT NOT NULL
+    updated_at  TEXT NOT NULL,
+    UNIQUE (robot_id, date)
 );
+CREATE INDEX IF NOT EXISTS idx_daily_usage_date ON daily_usage(date);
 
 CREATE TABLE IF NOT EXISTS feeders (
     id          TEXT PRIMARY KEY,        -- Whisker feeder unit id
@@ -115,9 +134,11 @@ CREATE TABLE IF NOT EXISTS food_level (
 CREATE INDEX IF NOT EXISTS idx_food_level_ts ON food_level(timestamp);
 
 CREATE TABLE IF NOT EXISTS wait_time (
-    timestamp   TEXT PRIMARY KEY,        -- collection time of the reading
+    robot_id    TEXT,                    -- NULL only for unclaimed legacy rows
+    timestamp   TEXT NOT NULL,           -- collection time of the reading
     minutes     INTEGER,                 -- clean-cycle wait time setting
-    inserted_at TEXT NOT NULL
+    inserted_at TEXT NOT NULL,
+    UNIQUE (robot_id, timestamp)
 );
 
 CREATE TABLE IF NOT EXISTS push_subscriptions (
@@ -224,6 +245,8 @@ def init_db() -> None:
     try:
         with connect() as conn:
             _migrate_feeder_tables(conn)
+            _add_missing_columns(conn)
+            _migrate_litter_robot_tables(conn)
             conn.executescript(SCHEMA)
             _add_missing_columns(conn)
             _seed_wait_time_history(conn)
@@ -233,6 +256,10 @@ def init_db() -> None:
         if any(marker in str(exc) for marker in _READONLY_MARKERS):
             raise DatabaseNotWritable(_unwritable_message(path)) from exc
         raise
+
+
+def _tables(conn: sqlite3.Connection) -> set[str]:
+    return {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -288,9 +315,81 @@ def _migrate_feeder_tables(conn: sqlite3.Connection) -> None:
         )
 
 
+def _migrate_litter_robot_tables(conn: sqlite3.Connection) -> None:
+    """Rebuild the pre-multi-Litter-Robot `activities`, `daily_usage` and
+    `wait_time` tables with a robot_id column. As with the feeder tables, the old
+    uniqueness keys — (timestamp, action), date, timestamp — have no robot in
+    them, so two boxes would collide (daily_usage: the last robot collected
+    overwrote the other's count), and SQLite can't alter a constraint in place.
+    Activity ids are kept (invalid-weigh-in flags and links refer to them).
+    Existing rows keep robot_id NULL until claimed (see upsert_activities,
+    upsert_daily_usage, claim_legacy_wait_times). No-op on a fresh or
+    already-migrated DB."""
+    if "timestamp" in _columns(conn, "activities") and "robot_id" not in _columns(conn, "activities"):
+        conn.executescript(
+            """
+            BEGIN;
+            DROP INDEX IF EXISTS idx_activities_ts;
+            DROP INDEX IF EXISTS idx_activities_weight;
+            ALTER TABLE activities RENAME TO activities_old;
+            CREATE TABLE activities (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                robot_id    TEXT,
+                timestamp   TEXT NOT NULL,
+                action      TEXT NOT NULL,
+                weight_lbs  REAL,
+                inserted_at TEXT NOT NULL,
+                invalid_at  TEXT,
+                UNIQUE (robot_id, timestamp, action)
+            );
+            INSERT INTO activities (id, timestamp, action, weight_lbs, inserted_at, invalid_at)
+                SELECT id, timestamp, action, weight_lbs, inserted_at, invalid_at
+                FROM activities_old;
+            DROP TABLE activities_old;
+            COMMIT;
+            """
+        )
+    if "date" in _columns(conn, "daily_usage") and "robot_id" not in _columns(conn, "daily_usage"):
+        conn.executescript(
+            """
+            BEGIN;
+            ALTER TABLE daily_usage RENAME TO daily_usage_old;
+            CREATE TABLE daily_usage (
+                robot_id    TEXT,
+                date        TEXT NOT NULL,
+                cycles      INTEGER,
+                updated_at  TEXT NOT NULL,
+                UNIQUE (robot_id, date)
+            );
+            INSERT INTO daily_usage (date, cycles, updated_at)
+                SELECT date, cycles, updated_at FROM daily_usage_old;
+            DROP TABLE daily_usage_old;
+            COMMIT;
+            """
+        )
+    if "timestamp" in _columns(conn, "wait_time") and "robot_id" not in _columns(conn, "wait_time"):
+        conn.executescript(
+            """
+            BEGIN;
+            ALTER TABLE wait_time RENAME TO wait_time_old;
+            CREATE TABLE wait_time (
+                robot_id    TEXT,
+                timestamp   TEXT NOT NULL,
+                minutes     INTEGER,
+                inserted_at TEXT NOT NULL,
+                UNIQUE (robot_id, timestamp)
+            );
+            INSERT INTO wait_time (timestamp, minutes, inserted_at)
+                SELECT timestamp, minutes, inserted_at FROM wait_time_old;
+            DROP TABLE wait_time_old;
+            COMMIT;
+            """
+        )
+
+
 def _add_missing_columns(conn: sqlite3.Connection) -> None:
     for table, column, col_type in _ADDED_COLUMNS:
-        if column not in _columns(conn, table):
+        if table in _tables(conn) and column not in _columns(conn, table):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
 
 
@@ -309,6 +408,8 @@ def _count_new(conn: sqlite3.Connection, fn) -> int:
 # two rows fill the gap: 7 min "since the beginning" (epoch) and 15 min from the
 # day it changed (local midnight of 2026-06-14). Add a row here whenever the delay
 # changes again — though going forward record_wait_time captures changes live.
+# This is the history of the original box (Poodini): it's seeded with robot_id
+# NULL and claimed by the account's oldest Litter-Robot (claim_legacy_wait_times).
 def _wait_time_history() -> list[tuple[str, int]]:
     changed = datetime(2026, 6, 14).astimezone(timezone.utc).isoformat()
     return [("1970-01-01T00:00:00+00:00", 7), (changed, 15)]
@@ -316,12 +417,14 @@ def _wait_time_history() -> list[tuple[str, int]]:
 
 def _seed_wait_time_history(conn: sqlite3.Connection) -> None:
     """Idempotently seed the known wait-time history (see _wait_time_history()).
-    INSERT OR IGNORE on the timestamp PK makes this safe to run on every startup
-    and never clobbers a live snapshot recorded by record_wait_time()."""
+    A seed row is skipped when any row (claimed by a robot or not) already has
+    its timestamp — NULL robot_ids never collide in the UNIQUE key, so INSERT OR
+    IGNORE alone would re-add each seed on every startup once it was claimed."""
     now = _now()
     conn.executemany(
-        "INSERT OR IGNORE INTO wait_time (timestamp, minutes, inserted_at) VALUES (?, ?, ?)",
-        [(ts, minutes, now) for ts, minutes in _wait_time_history()],
+        """INSERT INTO wait_time (timestamp, minutes, inserted_at)
+           SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM wait_time WHERE timestamp = ?)""",
+        [(ts, minutes, now, ts) for ts, minutes in _wait_time_history()],
     )
 
 
@@ -360,35 +463,117 @@ def upsert_weight_readings(readings: Iterable[dict[str, Any]]) -> int:
         )
 
 
-def upsert_activities(activities: Iterable[dict[str, Any]]) -> int:
-    now = _now()
-    rows = [(a["timestamp"], a["action"], a.get("weight_lbs"), now) for a in activities]
+def upsert_litter_robots(robots: Iterable[dict[str, Any]]) -> int:
+    rows = [
+        (str(r["id"]), r.get("name"), r.get("serial"), r.get("setup_at"), _now())
+        for r in robots
+    ]
     if not rows:
         return 0
     with connect() as conn:
         return _count_new(
             conn,
             lambda: conn.executemany(
-                """INSERT OR IGNORE INTO activities
-                   (timestamp, action, weight_lbs, inserted_at) VALUES (?, ?, ?, ?)""",
+                """INSERT INTO litter_robots (id, name, serial, setup_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET name=excluded.name,
+                                                 serial=excluded.serial,
+                                                 setup_at=excluded.setup_at,
+                                                 updated_at=excluded.updated_at""",
                 rows,
             ),
         )
 
 
-def upsert_daily_usage(days: Iterable[dict[str, Any]]) -> int:
+def upsert_activities(activities: Iterable[dict[str, Any]]) -> int:
+    """Insert activity rows, deduped per Litter-Robot. A row stored before robots
+    were told apart (robot_id NULL) is claimed by the robot that re-fetches it
+    rather than duplicated — NULL never collides in the UNIQUE key, and each
+    robot's first run re-fetches its whole history (its cursor starts empty).
+    Claiming keeps the row's id and invalid flag. Rows no robot re-fetches stay
+    NULL (unknown robot) but still count everywhere. Every row must name its
+    robot_id: an untagged one would never dedup."""
     now = _now()
-    rows = [(d["date"], d["cycles"], now) for d in days]
+    rows = [
+        (str(a["robot_id"]), a["timestamp"], a["action"], a.get("weight_lbs"), now)
+        for a in activities
+    ]
     if not rows:
         return 0
     with connect() as conn:
+        if conn.execute("SELECT 1 FROM activities WHERE robot_id IS NULL LIMIT 1").fetchone():
+            conn.executemany(
+                """UPDATE OR IGNORE activities SET robot_id = ?
+                   WHERE id = (SELECT id FROM activities
+                               WHERE robot_id IS NULL AND timestamp = ? AND action = ?
+                               LIMIT 1)""",
+                [(r[0], r[1], r[2]) for r in rows],
+            )
         return _count_new(
             conn,
             lambda: conn.executemany(
-                """INSERT INTO daily_usage (date, cycles, updated_at) VALUES (?, ?, ?)
-                   ON CONFLICT(date) DO UPDATE SET cycles=excluded.cycles,
-                                                   updated_at=excluded.updated_at""",
+                """INSERT OR IGNORE INTO activities
+                   (robot_id, timestamp, action, weight_lbs, inserted_at)
+                   VALUES (?, ?, ?, ?, ?)""",
                 rows,
+            ),
+        )
+
+
+def upsert_daily_usage(robot_id: str, days: Iterable[dict[str, Any]]) -> int:
+    """Store one Litter-Robot's daily cycle counts. A legacy row (robot_id NULL,
+    from before robots were told apart) for a day this robot now reports is
+    dropped: it held a single robot's count, possibly the wrong robot's (the
+    last one collected overwrote the other), and the per-robot rows supersede
+    it. Legacy days no robot re-reports (older than the insight window) stay."""
+    now = _now()
+    rows = [(robot_id, d["date"], d["cycles"], now) for d in days]
+    if not rows:
+        return 0
+    with connect() as conn:
+        conn.executemany(
+            "DELETE FROM daily_usage WHERE robot_id IS NULL AND date = ?",
+            [(r[1],) for r in rows],
+        )
+        return _count_new(
+            conn,
+            lambda: conn.executemany(
+                """INSERT INTO daily_usage (robot_id, date, cycles, updated_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(robot_id, date) DO UPDATE SET cycles=excluded.cycles,
+                                                             updated_at=excluded.updated_at""",
+                rows,
+            ),
+        )
+
+
+def claim_legacy_activities(robot_id: str, before: str | None) -> int:
+    """Attribute unclaimed legacy activity rows (robot_id NULL) older than
+    `before` — the second robot's setup time; None when there's only one robot —
+    to `robot_id`, the oldest robot, which is the only one that existed then.
+    Runs after the re-fetch claim (upsert_activities), for rows Whisker no
+    longer returns. Rows after `before` that no robot re-fetched stay NULL:
+    they could be either robot's."""
+    clause, params = "robot_id IS NULL", [robot_id]
+    if before:
+        clause += " AND timestamp < ?"
+        params.append(_parse_ts(before).astimezone(timezone.utc).isoformat())
+    with connect() as conn:
+        return _count_new(
+            conn,
+            lambda: conn.execute(f"UPDATE OR IGNORE activities SET robot_id = ? WHERE {clause}", params),
+        )
+
+
+def claim_legacy_wait_times(robot_id: str) -> int:
+    """Attribute wait-time rows stored before robots were told apart (the seeded
+    history plus snapshots, all of the original box) to `robot_id`. The
+    collector passes the account's oldest Litter-Robot (earliest setup)."""
+    with connect() as conn:
+        return _count_new(
+            conn,
+            lambda: conn.execute(
+                "UPDATE wait_time SET robot_id = ? WHERE robot_id IS NULL", [robot_id]
             ),
         )
 
@@ -474,11 +659,14 @@ def upsert_feedings(feedings: Iterable[dict[str, Any]]) -> int:
         )
 
 
-def latest_activity_timestamp() -> str | None:
-    """Newest stored activity timestamp (ISO-8601 UTC), or None if empty.
+def latest_activity_timestamp(robot_id: str) -> str | None:
+    """Newest stored activity timestamp (ISO-8601 UTC) for one Litter-Robot, or
+    None if it has none yet — so a newly added robot gets its own full backfill.
     Drives incremental collection: later runs only fetch events after this."""
     with connect() as conn:
-        row = conn.execute("SELECT MAX(timestamp) AS ts FROM activities").fetchone()
+        row = conn.execute(
+            "SELECT MAX(timestamp) AS ts FROM activities WHERE robot_id = ?", [robot_id]
+        ).fetchone()
     return row["ts"] if row and row["ts"] else None
 
 
@@ -492,10 +680,12 @@ def latest_feeding_timestamp(feeder_id: str) -> str | None:
     return row["ts"] if row and row["ts"] else None
 
 
-def latest_usage_date() -> str | None:
-    """Newest stored daily-usage date (YYYY-MM-DD), or None if empty."""
+def latest_usage_date(robot_id: str) -> str | None:
+    """Newest stored daily-usage date (YYYY-MM-DD) for one Litter-Robot, or None."""
     with connect() as conn:
-        row = conn.execute("SELECT MAX(date) AS d FROM daily_usage").fetchone()
+        row = conn.execute(
+            "SELECT MAX(date) AS d FROM daily_usage WHERE robot_id = ?", [robot_id]
+        ).fetchone()
     return row["d"] if row and row["d"] else None
 
 
@@ -520,8 +710,8 @@ def record_food_level(feeder_id: str, level: int | None) -> bool:
     return True
 
 
-def record_wait_time(minutes: int | None) -> bool:
-    """Snapshot the clean-cycle wait time, only when it changes. We can't know
+def record_wait_time(robot_id: str, minutes: int | None) -> bool:
+    """Snapshot a Litter-Robot's clean-cycle wait time, only when it changes. We can't know
     what it was historically (the API only reports the current value), so this
     captures changes going forward — letting us turn each cat detection + clean
     cycle into an approximate time-in-box (the cycle fires this many minutes
@@ -531,13 +721,15 @@ def record_wait_time(minutes: int | None) -> bool:
     now = _now()
     with connect() as conn:
         last = conn.execute(
-            "SELECT minutes FROM wait_time ORDER BY timestamp DESC LIMIT 1"
+            "SELECT minutes FROM wait_time WHERE robot_id = ? ORDER BY timestamp DESC LIMIT 1",
+            [robot_id],
         ).fetchone()
         if last is not None and last["minutes"] == minutes:
             return False
         conn.execute(
-            "INSERT OR IGNORE INTO wait_time (timestamp, minutes, inserted_at) VALUES (?, ?, ?)",
-            (now, int(minutes), now),
+            """INSERT OR IGNORE INTO wait_time (robot_id, timestamp, minutes, inserted_at)
+               VALUES (?, ?, ?, ?)""",
+            (robot_id, now, int(minutes), now),
         )
     return True
 
@@ -599,6 +791,14 @@ def get_pets() -> list[dict[str, Any]]:
 def pet_exists(pet_id: str) -> bool:
     with connect() as conn:
         return conn.execute("SELECT 1 FROM pets WHERE id = ?", [pet_id]).fetchone() is not None
+
+
+def get_litter_robots() -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT id, name, serial, setup_at FROM litter_robots ORDER BY setup_at, id"
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def get_feeders() -> list[dict[str, Any]]:
@@ -722,7 +922,7 @@ def _attributed_weighins(
     the pet it's attributed to (or None)."""
     with connect() as conn:
         raw = conn.execute(
-            f"""SELECT id, timestamp, weight_lbs, invalid_at FROM activities
+            f"""SELECT id, robot_id, timestamp, weight_lbs, invalid_at FROM activities
                 {_and(where, "weight_lbs IS NOT NULL")} ORDER BY timestamp""",
             params or [],
         ).fetchall()
@@ -769,7 +969,7 @@ def set_weigh_in_invalid(activity_id: int, invalid: bool) -> dict[str, Any] | No
     stamp = _now() if invalid else None
     with connect() as conn:
         row = conn.execute(
-            "SELECT id, timestamp, weight_lbs FROM activities "
+            "SELECT id, robot_id, timestamp, weight_lbs FROM activities "
             "WHERE id = ? AND weight_lbs IS NOT NULL",
             [activity_id],
         ).fetchone()
@@ -792,6 +992,7 @@ def set_weigh_in_invalid(activity_id: int, invalid: bool) -> dict[str, Any] | No
         [owner] = _attribute_weighins([row], *_attribution_refs(conn))
     return {
         "id": row["id"],
+        "robot_id": row["robot_id"],
         "timestamp": row["timestamp"],
         "weight_lbs": row["weight_lbs"],
         "invalid": invalid,
@@ -802,13 +1003,15 @@ def set_weigh_in_invalid(activity_id: int, invalid: bool) -> dict[str, Any] | No
 def get_usage(
     start: str | None = None, end: str | None = None
 ) -> list[dict[str, Any]]:
-    """Per-day usage: clean cycles (from insights) + weigh-ins (from activities)."""
+    """Per-day usage, all Litter-Robots together: clean cycles (from insights) +
+    weigh-ins (from activities)."""
     cyc_where, cyc_params = _range("date", start, end)
     with connect() as conn:
         cycles = {
             r["date"]: r["cycles"]
             for r in conn.execute(
-                f"SELECT date, cycles FROM daily_usage{cyc_where} ORDER BY date",
+                f"""SELECT date, SUM(cycles) AS cycles FROM daily_usage{cyc_where}
+                    GROUP BY date ORDER BY date""",
                 cyc_params,
             ).fetchall()
         }
@@ -878,8 +1081,10 @@ def get_activities(
         # Filtering by cat happens after attribution (in Python), so the SQL
         # LIMIT can't apply until then.
         rows = conn.execute(
-            f"""SELECT id, timestamp, action, weight_lbs, invalid_at FROM activities
-                {where} ORDER BY timestamp DESC"""
+            f"""SELECT a.id, a.robot_id, r.name AS robot_name, a.timestamp, a.action,
+                       a.weight_lbs, a.invalid_at
+                FROM activities a LEFT JOIN litter_robots r ON r.id = a.robot_id
+                {where} ORDER BY a.timestamp DESC"""
             + ("" if pet_id else " LIMIT ?"),
             params if pet_id else [*params, limit],
         ).fetchall()
@@ -955,63 +1160,92 @@ def _parse_ts(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
-def _pair_owners(pairs: list[tuple[datetime, float]]) -> list[str | None]:
-    """The cat behind each (cycle, gap) visit: whoever made the latest weigh-in
-    within the visit itself (Cat Detected -> clean cycle, with a minute of slack
-    before detection). A visit with no weigh-in (cat never settled on the scale)
-    can't be attributed — it must not inherit an earlier visit's cat."""
-    weighins = _attributed_weighins()
-    times = [_parse_ts(r["timestamp"]) for r, _ in weighins]
-    owners: list[str | None] = []
-    for when, gap in pairs:
-        i = bisect_right(times, when)  # weighins[i - 1] is the latest at/before `when`
+# A visit (and its pairing, wait time and weigh-in) belongs to one Litter-Robot;
+# rows with robot_id NULL (unclaimed legacy) form their own group.
+_Visit = tuple[str | None, datetime, float]  # (robot_id, clean-cycle time, gap secs)
+
+
+def _pair_owners(pairs: list[_Visit]) -> list[str | None]:
+    """The cat behind each visit: whoever made the latest weigh-in on the same
+    robot within the visit itself (Cat Detected -> clean cycle, with a minute of
+    slack before detection). A visit with no weigh-in (cat never settled on the
+    scale) can't be attributed — it must not inherit an earlier visit's cat, nor
+    a weigh-in from the other box."""
+    by_robot: dict[str | None, tuple[list[datetime], list[str | None]]] = {}
+    for r, owner in _attributed_weighins():
+        times, owners = by_robot.setdefault(r["robot_id"], ([], []))
+        times.append(_parse_ts(r["timestamp"]))
+        owners.append(owner)
+    out: list[str | None] = []
+    for robot, when, gap in pairs:
+        times, owners = by_robot.get(robot, ([], []))
+        i = bisect_right(times, when)  # times[i - 1] is the latest at/before `when`
         ok = i > 0 and (when - times[i - 1]).total_seconds() <= gap + 60
-        owners.append(weighins[i - 1][1] if ok else None)
-    return owners
+        out.append(owners[i - 1] if ok else None)
+    return out
 
 
 def get_visit_durations(
     start: str | None = None, end: str | None = None, pet_id: str | None = None
 ) -> dict[str, Any]:
-    """Approximate time-in-box per bathroom visit.
+    """Approximate time-in-box per bathroom visit, across every Litter-Robot.
 
-    A visit is `Cat Detected -> ... -> Clean Cycle In Progress`; the cycle fires
-    `wait_time` minutes AFTER the cat leaves, so duration = (cycle start - cat
-    detected) - wait_time. Wait time comes from the recorded snapshots; for
-    visits predating any snapshot it's inferred as the largest valid setting that
-    fits under the shortest observed gap (a gap can't be shorter than the wait).
-    Returns count + median/mean seconds (median is robust to odd long pairings).
-    With `pet_id`, only visits whose weigh-in (the latest one in the 30 min
-    before the cycle) is attributed to that pet count.
+    A visit is `Cat Detected -> ... -> Clean Cycle In Progress` on one robot; the
+    cycle fires `wait_time` minutes AFTER the cat leaves, so duration = (cycle
+    start - cat detected) - wait_time. Wait time comes from that robot's
+    recorded snapshots (back-extended from its first one — a robot added later
+    has no seeded history); for visits with no snapshot at all it's inferred as
+    the largest valid setting that fits under the gaps (a gap can't be shorter
+    than the wait). Returns count + median/mean seconds (median is robust to odd
+    long pairings). With `pet_id`, only visits whose weigh-in (the latest one in
+    the visit, on the same robot) is attributed to that pet count.
     """
     where, params = _range("timestamp", start, end)
     cond = "(action = 'Cat Detected' OR action = 'Clean Cycle In Progress')"
     ev_where = f"{where} AND {cond}" if where else f" WHERE {cond}"
     with connect() as conn:
         events = conn.execute(
-            f"SELECT timestamp, action FROM activities{ev_where} ORDER BY timestamp",
+            f"SELECT robot_id, timestamp, action FROM activities{ev_where} ORDER BY timestamp",
             params,
         ).fetchall()
         waits = conn.execute(
-            "SELECT timestamp, minutes FROM wait_time ORDER BY timestamp"
+            "SELECT robot_id, timestamp, minutes FROM wait_time ORDER BY timestamp"
         ).fetchall()
+        oldest = conn.execute(
+            "SELECT id FROM litter_robots ORDER BY setup_at IS NULL, setup_at, id LIMIT 1"
+        ).fetchone()
 
-    snaps = [(_parse_ts(w["timestamp"]), w["minutes"]) for w in waits]
+    snaps: dict[str | None, list[tuple[datetime, int]]] = {}
+    for w in waits:
+        snaps.setdefault(w["robot_id"], []).append((_parse_ts(w["timestamp"]), w["minutes"]))
 
-    # Pair each clean cycle with the most recent preceding detection (within 30
-    # min, so manual cycles with no recent cat are excluded).
-    pairs: list[tuple[datetime, float]] = []
-    last_detect: datetime | None = None
+    def history(robot: str | None) -> list[tuple[datetime, int]]:
+        # A robot's own snapshots; else unclaimed legacy ones (the original
+        # box's, before claim_legacy_wait_times runs). Legacy activity rows no
+        # robot claimed fall back to the oldest robot's, whose history that is.
+        return (
+            snaps.get(robot)
+            or snaps.get(None)
+            or (snaps.get(oldest["id"]) if robot is None and oldest else None)
+            or []
+        )
+
+    # Pair each clean cycle with the same robot's most recent preceding detection
+    # (within 30 min, so manual cycles with no recent cat are excluded). The two
+    # boxes' streams interleave, so the pairing must never cross robots.
+    pairs: list[_Visit] = []
+    last_detect: dict[str | None, datetime | None] = {}
     for event in events:
-        when = _parse_ts(event["timestamp"])
+        robot, when = event["robot_id"], _parse_ts(event["timestamp"])
         if event["action"] == "Cat Detected":
-            last_detect = when
+            last_detect[robot] = when
         else:  # Clean Cycle In Progress
-            if last_detect is not None:
-                gap = (when - last_detect).total_seconds()
+            detected = last_detect.get(robot)
+            if detected is not None:
+                gap = (when - detected).total_seconds()
                 if 0 < gap <= 1800:
-                    pairs.append((when, gap))
-            last_detect = None
+                    pairs.append((robot, when, gap))
+            last_detect[robot] = None
 
     owners = _pair_owners(pairs) if pairs else []
     if pet_id:
@@ -1021,37 +1255,40 @@ def get_visit_durations(
     if not pairs:
         return {"count": 0, "median_sec": None, "mean_sec": None}
 
-    # Backstop for visits older than any wait_time row: the known history is
-    # seeded back to epoch (see _wait_time_history), so this normally finds a
-    # snapshot for every visit. If one is somehow missing, infer it — each gap is
-    # wait + duration, so the wait is the largest valid setting that fits under it;
-    # take the mode of that across the pre-snapshot visits (robust to the odd bad
-    # pairing, assuming the setting was constant before the earliest snapshot).
+    # Backstop for a group with no wait_time rows at all (e.g. legacy rows when
+    # nothing is recorded): each gap is wait + duration, so the wait is the
+    # largest valid setting that fits under it; take the mode across those
+    # visits (robust to the odd bad pairing).
     def _snapped_wait(gap: float) -> int:
         fits = [m for m in _VALID_WAIT_TIMES if m * 60 <= gap]
         return fits[-1] if fits else _VALID_WAIT_TIMES[0]
 
-    earliest_snap = snaps[0][0] if snaps else None
-    pre = [gap for when, gap in pairs if earliest_snap is None or when < earliest_snap]
+    unsnapped = [gap for robot, _, gap in pairs if not history(robot)]
     inferred = (
-        Counter(_snapped_wait(g) for g in pre).most_common(1)[0][0]
-        if pre
+        Counter(_snapped_wait(g) for g in unsnapped).most_common(1)[0][0]
+        if unsnapped
         else _VALID_WAIT_TIMES[0]
     )
 
-    def wait_at(when: datetime) -> int:
-        active = [m for ts, m in snaps if ts <= when]
-        return active[-1] if active else inferred
+    def wait_at(robot: str | None, when: datetime) -> int:
+        # The setting in effect then; before a robot's first snapshot, that
+        # first one (a robot added later has no seeded history); else inferred.
+        hist = history(robot)
+        active = [m for ts, m in hist if ts <= when]
+        if active:
+            return active[-1]
+        return hist[0][1] if hist else inferred
 
     # Drop zero-length results (gap <= wait time): pairing artifacts / near-instant
     # detections, not real time-in-box.
     samples = [
         (when, dur, owner)
-        for (when, gap), owner in zip(pairs, owners)
-        if round(dur := max(0.0, gap - wait_at(when) * 60)) > 0
+        for (robot, when, gap), owner in zip(pairs, owners)
+        if round(dur := max(0.0, gap - wait_at(robot, when) * 60)) > 0
     ]
     if not samples:
         return {"count": 0, "median_sec": None, "mean_sec": None, "samples": []}
+    samples.sort(key=lambda s: s[0])
     durations = sorted(d for _, d, _ in samples)
     n = len(durations)
     median = durations[n // 2] if n % 2 else (durations[n // 2 - 1] + durations[n // 2]) / 2
@@ -1091,11 +1328,14 @@ def get_stats(pet_id: str | None = None) -> dict[str, Any]:
             wparams,
         ).fetchone()
 
+        # Cycles are stored per robot per day; a day's usage is all robots'.
         usage = conn.execute(
-            "SELECT COALESCE(SUM(cycles), 0) AS total, COUNT(*) AS days FROM daily_usage"
+            "SELECT COALESCE(SUM(cycles), 0) AS total, COUNT(DISTINCT date) AS days "
+            "FROM daily_usage"
         ).fetchone()
         busiest = conn.execute(
-            "SELECT date, cycles FROM daily_usage ORDER BY cycles DESC, date DESC LIMIT 1"
+            "SELECT date, SUM(cycles) AS cycles FROM daily_usage GROUP BY date "
+            "ORDER BY cycles DESC, date DESC LIMIT 1"
         ).fetchone()
 
         # Feeder stats cover only the pet's own + shared feeders (all, with no pet).
@@ -1125,8 +1365,9 @@ def get_stats(pet_id: str | None = None) -> dict[str, Any]:
             f"SELECT COUNT(*) AS count FROM activities WHERE {_FAULT_WHERE}"
         ).fetchone()
         last_fault = conn.execute(
-            f"SELECT timestamp, action FROM activities WHERE {_FAULT_WHERE} "
-            "ORDER BY timestamp DESC LIMIT 1"
+            f"SELECT a.timestamp, a.action, r.name AS robot_name FROM activities a "
+            f"LEFT JOIN litter_robots r ON r.id = a.robot_id WHERE {_FAULT_WHERE} "
+            "ORDER BY a.timestamp DESC LIMIT 1"
         ).fetchone()
 
     latest_w = latest["weight_lbs"] if latest else None

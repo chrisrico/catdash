@@ -6,9 +6,10 @@
   // a bad reading (or restore one). Flagged rows stay in the feed, struck through.
   // With several cats, each weigh-in names the cat it's attributed to (pets
   // gives names and colours); other events are the box's own and name none.
-  let { activities, onToggleInvalid = null, pets = [] } = $props();
+  // showRobot adds a column naming the Litter-Robot (accounts with more than one).
+  let { activities, onToggleInvalid = null, pets = [], showRobot = false } = $props();
   const showCat = $derived(pets.length > 1);
-  const cols = $derived(3 + (onToggleInvalid ? 1 : 0) + (showCat ? 1 : 0));
+  const cols = $derived(3 + (onToggleInvalid ? 1 : 0) + (showCat ? 1 : 0) + (showRobot ? 1 : 0));
 </script>
 
 <div class="table-wrap">
@@ -16,6 +17,7 @@
     <thead>
       <tr>
         <th>When</th>
+        {#if showRobot}<th>Robot</th>{/if}
         <th>Event</th>
         {#if showCat}<th>Cat</th>{/if}
         <th class="num">Weight</th>
@@ -29,6 +31,7 @@
         {#each activities as r}
           <tr class:invalid={r.invalid}>
             <td>{fmtDateTime(r.timestamp)}</td>
+            {#if showRobot}<td>{r.robot_name ?? "—"}</td>{/if}
             <td>{r.weight_lbs != null ? r.action.replace(/:.*$/, "") : r.action}</td>
             {#if showCat}
               <td>

@@ -14,8 +14,8 @@ Decision log / gotchas that git history can't tell you. Read before proposing ap
 
 ## Per-cat data (2026-10-07)
 
-Account: Satoshi (~11 lb) + Lilybug (~7.5 lb, joined ~Oct 2026), ONE shared
-Litter-Robot ("Poodini"), ONE feeder ("Foodboi"). Lilybug is fed by hand, so a cat
+Account: Satoshi (~11 lb) + Lilybug (~7.5 lb, joined ~Oct 2026), two shared
+Litter-Robots ("Poodini"; "Upstairs" since 2026-12-18), ONE feeder ("Foodboi"). Lilybug is fed by hand, so a cat
 can have no feeder at all; the UI then hides the food series.
 
 - **Litter-box activity has no pet field.** `getLitterRobot4Activity` rows are just
@@ -61,5 +61,32 @@ cat, a Household section for the box and feeders), not a pooled view. Gotchas:
   new cat never repaints the existing ones. Palette validated with the dataviz
   validator; `--cat-N` in app.css mirrors `cats` in echarts.js.
 
+## Second Litter-Robot (2026-12-22)
+
+"Upstairs" (LR4S1322354) joined Poodini on 2026-12-18. Until then nothing stored
+which box an event came from, so:
+- `activities` merged both streams (dedup key `(timestamp, action)`, one shared
+  incremental cursor); visit pairing crossed boxes (Poodini's 16:39 cycle paired
+  with Upstairs' 16:28 detection, Upstairs' 16:43 cycle dropped).
+- `daily_usage` was keyed by date: each run the last robot collected overwrote the
+  other's count (12-21 stored 3, real total 5).
+- `wait_time` was one global series — two different delays would flip-flop.
+
+Now all three carry `robot_id` (migration rebuilds the tables, keeping activity ids
+and invalid flags). Legacy rows (robot_id NULL) are claimed like legacy feedings:
+each robot's first run re-fetches its full history and claims the matching NULL
+row. Gotchas:
+- **Whisker's activity history now reaches back only ~13 months** (to 2025-11-21 on
+  2026-12-22), so Poodini's first two months can't be re-fetched. NULL rows older
+  than the second robot's setup are given to the oldest robot
+  (`claim_legacy_activities`); later ones a re-fetch didn't claim stay NULL.
+- Seeded wait-time history is Poodini's; it's seeded NULL and claimed by the
+  oldest robot. A robot added later back-extends its first snapshot.
+- The insight window is clamped to setup + 1 day, so a robot's setup day has no
+  daily cycle count (Upstairs: 12-18). Its activity rows are still there.
+- Verified on a copy of the real DB: 4680 legacy + 6 new = 4686 rows, 0 NULL,
+  0 dupes, 5 invalid flags kept; second run incremental per robot, 0 new.
+
 ## Change log
 - 2026-10-07 → per-cat feeders + weigh-in attribution → (see `git log --grep=feeder`)
+- 2026-12-22 → per-robot Litter-Robot data → (see `git log --grep=Litter-Robot`)

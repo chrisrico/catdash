@@ -19,6 +19,7 @@
   let pets = $state([]);
   // Feeder units and the cat each is assigned to (pet_id null = shared).
   let feeders = $state([]);
+  let litterRobots = $state([]);
   // UI selections persist to localStorage (see the $effect below). Add a new
   // option here with loadPersisted(...) and a savePersisted line to persist it.
   let petId = $state(loadPersisted("petId", ""));
@@ -151,6 +152,7 @@
     statusError = false;
     await Promise.all([
       loadFeeders(),
+      loadLitterRobots(),
       loadSection("weights", `/api/weights?${qs}`),
       loadSection("food", `/api/food?${qs}`),
       // Stats feed the household cards and footnote — devices, not one cat.
@@ -199,6 +201,14 @@
       feeders = await fetchJSON("/api/feeders");
     } catch (err) {
       console.error("[catdash] failed to load feeders:", err);
+    }
+  }
+
+  async function loadLitterRobots() {
+    try {
+      litterRobots = await fetchJSON("/api/litter-robots");
+    } catch (err) {
+      console.error("[catdash] failed to load litter robots:", err);
     }
   }
 
@@ -483,7 +493,12 @@
         <ActivityFilter bind:selected={activityTypes} />
       </div>
       {#if sections.activities.data}
-        <ActivityTable activities={sections.activities.data} onToggleInvalid={setWeighInInvalid} {pets} />
+        <ActivityTable
+          activities={sections.activities.data}
+          showRobot={litterRobots.length > 1}
+          onToggleInvalid={setWeighInInvalid}
+          {pets}
+        />
       {:else if sections.activities.error}
         <div class="panel-error">Activity failed to load: {sections.activities.error}</div>
       {/if}
