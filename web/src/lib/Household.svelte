@@ -9,8 +9,13 @@
 
   let { stats, feeders = [], pets = [], foodLevels = [], onAssignFeeder = null } = $props();
 
-  const fault = $derived(stats?.faults ?? { count: 0, last: null });
-  const usage = $derived(stats?.usage);
+  // One card per Litter-Robot when there are several (each with its own
+  // cycles and faults); a single box keeps the household-wide "Litter box" card.
+  const boxes = $derived(
+    (stats?.litter_robots?.length ?? 0) > 1
+      ? stats.litter_robots
+      : [{ id: "all", name: "Litter box", usage: stats?.usage, faults: stats?.faults }]
+  );
 
   // Hopper sparkline for one feeder: its level snapshots in range, carried to
   // now. With none in range, the current level (stats, which aren't
@@ -43,21 +48,25 @@
 </script>
 
 <section class="household">
-  <div class="card">
-    <div class="label">Litter box</div>
-    <div class="value">
-      {usage ? usage.avg_cycles.toFixed(1) : "—"}<small> cycles / day</small>
+  {#each boxes as box (box.id)}
+    {@const usage = box.usage}
+    {@const fault = box.faults ?? { count: 0, last: null }}
+    <div class="card">
+      <div class="label">{box.name || "Litter box"}</div>
+      <div class="value">
+        {usage ? usage.avg_cycles.toFixed(1) : "—"}<small> cycles / day</small>
+      </div>
+      <div class="delta flat">
+        {#if usage?.busiest_day}all-time average · busiest: {usage.busiest_day.cycles} on {fmtDay(dayToLocalTime(usage.busiest_day.date))}{/if}
+      </div>
+      <div class="house-row">
+        <span>Faults</span>
+        <span class:bad={fault.count > 0}>
+          {fault.count}{#if fault.last}{" · "}last {fault.last.action}, {fmtDateTime(fault.last.timestamp)}{/if}
+        </span>
+      </div>
     </div>
-    <div class="delta flat">
-      {#if usage?.busiest_day}all-time average · busiest: {usage.busiest_day.cycles} on {fmtDay(dayToLocalTime(usage.busiest_day.date))}{/if}
-    </div>
-    <div class="house-row">
-      <span>Faults</span>
-      <span class:bad={fault.count > 0}>
-        {fault.count}{#if fault.last}{" · "}last {fault.last.action}{#if fault.last.robot_name}{" "}({fault.last.robot_name}){/if}, {fmtDateTime(fault.last.timestamp)}{/if}
-      </span>
-    </div>
-  </div>
+  {/each}
 
   {#each feeders as f (f.id)}
     {@const h = hopper(f.id)}

@@ -409,9 +409,9 @@ async def collect() -> dict:
             # Legacy rows Whisker no longer returns (its activity history now
             # reaches back ~13 months) can't be claimed by a re-fetch. Those from
             # before the second robot was set up can only be the oldest robot's.
-            db.claim_legacy_activities(
-                str(by_age[0].id), _setup_at(by_age[1]) if len(by_age) > 1 else None
-            )
+            second_setup = _setup_at(by_age[1]) if len(by_age) > 1 else None
+            db.claim_legacy_activities(str(by_age[0].id), second_setup)
+            db.claim_legacy_usage(str(by_age[0].id), second_setup)
         new_feedings = db.upsert_feedings(feeding_rows)
 
         summary = {

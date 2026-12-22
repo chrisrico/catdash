@@ -565,6 +565,22 @@ def claim_legacy_activities(robot_id: str, before: str | None) -> int:
         )
 
 
+def claim_legacy_usage(robot_id: str, before: str | None) -> int:
+    """Like claim_legacy_activities, for daily cycle counts: legacy days before
+    the second robot's setup date (None: one robot, every day) are the oldest
+    robot's. Later legacy days are dropped as each robot re-reports them (see
+    upsert_daily_usage), so whatever is left after that stays NULL."""
+    clause, params = "robot_id IS NULL", [robot_id]
+    if before:
+        clause += " AND date < ?"
+        params.append(_parse_ts(before).date().isoformat())
+    with connect() as conn:
+        return _count_new(
+            conn,
+            lambda: conn.execute(f"UPDATE OR IGNORE daily_usage SET robot_id = ? WHERE {clause}", params),
+        )
+
+
 def claim_legacy_wait_times(robot_id: str) -> int:
     """Attribute wait-time rows stored before robots were told apart (the seeded
     history plus snapshots, all of the original box) to `robot_id`. The
@@ -1369,6 +1385,7 @@ def get_stats(pet_id: str | None = None) -> dict[str, Any]:
             f"LEFT JOIN litter_robots r ON r.id = a.robot_id WHERE {_FAULT_WHERE} "
             "ORDER BY a.timestamp DESC LIMIT 1"
         ).fetchone()
+        robots = _litter_robot_stats(conn)
 
     latest_w = latest["weight_lbs"] if latest else None
     earliest_w = earliest["weight_lbs"] if earliest else None
@@ -1406,7 +1423,53 @@ def get_stats(pet_id: str | None = None) -> dict[str, Any]:
             "count": faults["count"] if faults else 0,
             "last": dict(last_fault) if last_fault else None,
         },
+        # The same usage + fault figures for each Litter-Robot, oldest first.
+        "litter_robots": robots,
     }
+
+
+def _litter_robot_stats(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    out = []
+    for r in conn.execute(
+        "SELECT id, name FROM litter_robots ORDER BY setup_at IS NULL, setup_at, id"
+    ).fetchall():
+        usage = conn.execute(
+            "SELECT COALESCE(SUM(cycles), 0) AS total, COUNT(*) AS days "
+            "FROM daily_usage WHERE robot_id = ?",
+            [r["id"]],
+        ).fetchone()
+        busiest = conn.execute(
+            "SELECT date, cycles FROM daily_usage WHERE robot_id = ? "
+            "ORDER BY cycles DESC, date DESC LIMIT 1",
+            [r["id"]],
+        ).fetchone()
+        faults = conn.execute(
+            f"SELECT COUNT(*) AS n FROM activities WHERE robot_id = ? AND {_FAULT_WHERE}",
+            [r["id"]],
+        ).fetchone()
+        last_fault = conn.execute(
+            f"SELECT timestamp, action FROM activities WHERE robot_id = ? AND {_FAULT_WHERE} "
+            "ORDER BY timestamp DESC LIMIT 1",
+            [r["id"]],
+        ).fetchone()
+        days = usage["days"] or 0
+        out.append(
+            {
+                "id": r["id"],
+                "name": r["name"],
+                "usage": {
+                    "total_cycles": usage["total"],
+                    "days": days,
+                    "avg_cycles": round(usage["total"] / days, 2) if days else 0,
+                    "busiest_day": dict(busiest) if busiest else None,
+                },
+                "faults": {
+                    "count": faults["n"],
+                    "last": dict(last_fault) if last_fault else None,
+                },
+            }
+        )
+    return out
 
 
 # --------------------------------------------------------------------------- #

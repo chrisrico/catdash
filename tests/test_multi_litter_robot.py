@@ -74,6 +74,16 @@ class TwoRobotsTest(unittest.TestCase):
         self.assertEqual(stats["busiest_day"], {"date": "2026-12-21", "cycles": 6})
         self.assertEqual(db.latest_usage_date(B), "2026-12-21")
 
+    def test_stats_break_usage_and_faults_down_by_robot(self):
+        db.upsert_daily_usage(A, [{"date": "2026-12-20", "cycles": 2}, {"date": "2026-12-21", "cycles": 4}])
+        db.upsert_daily_usage(B, [{"date": "2026-12-21", "cycles": 2}])
+        db.upsert_activities([_act(B, "2026-12-21T10:00:00+00:00", "Drawer Full")])
+        a, b = db.get_stats()["litter_robots"]
+        self.assertEqual((a["name"], a["usage"]["total_cycles"], a["usage"]["avg_cycles"]), ("Poodini", 6, 3.0))
+        self.assertEqual((b["name"], b["usage"]["total_cycles"], b["faults"]["count"]), ("Upstairs", 2, 1))
+        self.assertEqual(a["faults"], {"count": 0, "last": None})
+        self.assertEqual(b["faults"]["last"]["action"], "Drawer Full")
+
     def test_activity_feed_names_the_robot(self):
         db.upsert_activities([_act(B, "2026-12-21T16:43:18+00:00", "Clean Cycle In Progress")])
         (row,) = db.get_activities()
@@ -212,6 +222,13 @@ class LegacyMigrationTest(unittest.TestCase):
             self.assertIsNone(
                 conn.execute("SELECT 1 FROM activities WHERE robot_id IS NULL").fetchone()
             )
+
+    def test_legacy_days_before_the_second_robot_are_the_oldest_robots(self):
+        db.upsert_litter_robots([{"id": A, "name": "Poodini"}])
+        db.claim_legacy_usage(A, "2026-12-18T18:15:18.336Z")
+        with db.connect() as conn:
+            owner = dict(conn.execute("SELECT date, robot_id FROM daily_usage").fetchall())
+        self.assertEqual(owner, {"2025-10-01": A, "2026-12-21": None})
 
     def test_per_robot_counts_replace_the_overwritten_legacy_day(self):
         db.upsert_daily_usage(A, [{"date": "2026-12-21", "cycles": 4}])
